@@ -49,7 +49,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         audioMuteController.restoreIfNeeded()
     }
 
-    private func reloadConfig() {
+    @discardableResult
+    private func reloadConfig() -> Bool {
         do {
             config = try ConfigLoader.load()
             historyStore = HistoryStore(
@@ -57,8 +58,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 keepRecordings: config.keepAudioRecordings
             )
             ensureDefaultVocabFile()
+            return true
         } catch {
             lastErrorText = "读取配置失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -147,7 +150,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let frontApp = ActiveWindowContext.currentLabel()
+        let frontApp = ActiveWindowContext.currentFrontApp()
+        let initialAppLabel = PromptBuilder.formatActiveAppContext(appName: frontApp.name, windowTitle: nil)
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -174,7 +178,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 // Non-blocking start: prepares WAV writer + kicks off WebSocket handshake in background,
                 // allowing immediate mic capture & capsule display with zero clipped opening syllables.
-                try await pipe.start(activeApp: frontApp)
+                try await pipe.start(activeApp: initialAppLabel)
                 try self.audioCapture.start(
                     onChunk: { chunk in
                         Task { await pipe.appendAudio(chunk) }
@@ -198,6 +202,14 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.updateStatusBarAppearance()
                 self.startElapsedTimer(since: now)
+
+                // Enrich window title off the main thread so sluggish foreground apps never delay mic startup.
+                let appName = frontApp.name
+                let appPID = frontApp.pid
+                Task.detached(priority: .utility) {
+                    let enriched = ActiveWindowContext.resolveLabel(appName: appName, pid: appPID)
+                    await pipe.updateActiveApp(enriched)
+                }
             } catch {
                 self.audioMuteController.restoreIfNeeded()
                 await pipe.cancel()
@@ -214,6 +226,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopAndPolish() {
         stopElapsedTimer()
         guard let pipe = pipeline else {
+            audioMuteController.restoreIfNeeded()
             state = .idle
             hotkeyManager?.unregisterCancelEscape()
             overlay.hide()
@@ -567,7 +580,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleMuteBackgroundAudio() {
-        reloadConfig()
+        guard reloadConfig() else {
+            overlay.showToast("读取配置失败，未覆盖 config.json", isError: true, duration: 2.5)
+            return
+        }
         config.muteBackgroundAudio.toggle()
         if !config.muteBackgroundAudio {
             audioMuteController.restoreIfNeeded()

@@ -65,6 +65,10 @@ public actor RecordingPipeline {
         try await asr.start()
     }
 
+    public func updateActiveApp(_ activeApp: String?) {
+        self.currentActiveApp = activeApp
+    }
+
     public func appendAudio(_ pcmChunk: Data) async {
         wavWriter?.append(pcmChunk)
         if let asr = asrClient {

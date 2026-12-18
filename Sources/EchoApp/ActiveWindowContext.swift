@@ -5,21 +5,29 @@ import Foundation
 
 /// Lightweight frontmost app + focused window title reader.
 /// Reuses existing Accessibility permission with a strict timeout and never scrapes page/editor bodies.
-@MainActor
 enum ActiveWindowContext {
     private static let axTimeoutSeconds: Float = 0.08
 
-    static func currentLabel() -> String? {
+    /// Captures the frontmost app identity synchronously without blocking on Accessibility IPC.
+    @MainActor
+    static func currentFrontApp() -> (name: String?, pid: pid_t?) {
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            return nil
+            return (nil, nil)
         }
-        let appName = frontApp.localizedName
-        let windowTitle = readFocusedWindowTitle(pid: frontApp.processIdentifier)
+        return (frontApp.localizedName, frontApp.processIdentifier)
+    }
+
+    /// Resolves `AppName - WindowTitle` off the main thread so sluggish foreground apps never delay mic startup.
+    static func resolveLabel(appName: String?, pid: pid_t?) -> String? {
+        guard let pid else {
+            return PromptBuilder.formatActiveAppContext(appName: appName, windowTitle: nil)
+        }
+        let windowTitle = readFocusedWindowTitle(pid: pid)
         return PromptBuilder.formatActiveAppContext(appName: appName, windowTitle: windowTitle)
     }
 
     private static func readFocusedWindowTitle(pid: pid_t) -> String? {
-        guard ClipboardPaster.isAccessibilityTrusted(prompt: false) else {
+        guard AXIsProcessTrusted() else {
             return nil
         }
 
