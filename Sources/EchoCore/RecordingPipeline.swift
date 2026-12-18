@@ -139,11 +139,19 @@ public actor RecordingPipeline {
 
         try Task.checkCancellation()
 
+        let recentHistory = RecentHistoryContext.build(
+            rawTranscript: raw,
+            activeApp: currentActiveApp,
+            entries: historyStore.recent(),
+            excludeEntryID: currentEntryID
+        )
+
         let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: currentVocab)
         do {
             let polishResult = try await polisher.polish(
                 rawTranscript: raw,
                 activeApp: currentActiveApp,
+                recentHistory: recentHistory,
                 onProgress: { progress in
                     onStage?(.polishing(progress))
                 }
@@ -183,12 +191,20 @@ public actor RecordingPipeline {
         onProgress: (@Sendable (PolishProgress) -> Void)? = nil
     ) async throws -> HistoryEntry {
         let vocab = Vocab.load(from: config.resolvedVocabURL)
+        let recentHistory = RecentHistoryContext.build(
+            rawTranscript: entry.rawText,
+            activeApp: entry.activeApp,
+            entries: historyStore.recent(),
+            now: entry.createdAt,
+            excludeEntryID: entry.id
+        )
         let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: vocab)
         var updated = entry
         do {
             let result = try await polisher.polish(
                 rawTranscript: entry.rawText,
                 activeApp: entry.activeApp,
+                recentHistory: recentHistory,
                 onProgress: onProgress
             )
             updated.polishedText = result.text

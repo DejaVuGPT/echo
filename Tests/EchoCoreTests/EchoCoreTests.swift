@@ -334,6 +334,95 @@ struct EchoTestsMain {
             expect((formatted?.count ?? 0) <= "Chrome - ".count + 20, "truncated length exceeded limit")
         }
 
-        print("All EchoCore tests passed (13/13).")
+        runTest("recentHistoryContextOnlyAppliesToShortSameAppRecentUtterances") {
+            let now = Date()
+            let currentSelf = HistoryEntry(
+                id: "curr",
+                createdAt: now,
+                durationSeconds: 5,
+                activeApp: "Paseo - echo",
+                rawText: "隔壁泰山已经改完了吗"
+            )
+            let prevSameApp = HistoryEntry(
+                id: "prev1",
+                createdAt: now.addingTimeInterval(-60),
+                durationSeconds: 10,
+                activeApp: "Paseo - old-tab",
+                rawText: "原文1",
+                polishedText: "可以把隔壁 session 的思考改成 none。"
+            )
+            let prevLongFinishedRecently = HistoryEntry(
+                id: "prev2",
+                createdAt: now.addingTimeInterval(-250),
+                durationSeconds: 180, // finished 70s ago -> still within 180s window
+                activeApp: "Paseo - echo",
+                rawText: "原文2",
+                polishedText: "前面是一段很长的讨论，核心结论是继续用 Ollama Cloud。"
+            )
+            let prevOtherApp = HistoryEntry(
+                id: "other",
+                createdAt: now.addingTimeInterval(-30),
+                durationSeconds: 5,
+                activeApp: "WeChat - 家人群",
+                rawText: "晚上吃什么",
+                polishedText: "晚上吃什么？"
+            )
+            let staleSameApp = HistoryEntry(
+                id: "stale",
+                createdAt: now.addingTimeInterval(-600),
+                durationSeconds: 10,
+                activeApp: "Paseo - echo",
+                rawText: "旧记录",
+                polishedText: "十分钟前的旧记录。"
+            )
+
+            let entries = [currentSelf, prevOtherApp, prevSameApp, prevLongFinishedRecently, staleSameApp]
+
+            // 1. Short same-app utterance picks up recent same-app entries in chronological order, skipping self & other app
+            let ctx = RecentHistoryContext.build(
+                rawTranscript: "隔壁泰山改完了吗？把星号改成 none 真的更好吗？",
+                activeApp: "Paseo - echo",
+                entries: entries,
+                now: now,
+                excludeEntryID: "curr"
+            )
+            expect(ctx != nil, "expected recent history context for short same-app utterance")
+            expect(ctx?.contains("Ollama Cloud") == true, "should include recently finished long monologue")
+            expect(ctx?.contains("隔壁 session 的思考改成 none") == true, "should include latest same-app entry")
+            expect(ctx?.contains("晚上吃什么") == false, "should never leak other-app history")
+            expect(ctx?.contains("十分钟前") == false, "should exclude stale history")
+
+            // 2. Long utterance (>120 chars) must NOT attach recent history
+            let longUtterance = String(repeating: "这是一段本身语境完整的长口述内容。", count: 10)
+            let longCtx = RecentHistoryContext.build(
+                rawTranscript: longUtterance,
+                activeApp: "Paseo - echo",
+                entries: entries,
+                now: now,
+                excludeEntryID: "curr"
+            )
+            expect(longCtx == nil, "long utterance should not include recent history")
+
+            // 3. Different app returns nil
+            let otherAppCtx = RecentHistoryContext.build(
+                rawTranscript: "帮我发一下",
+                activeApp: "Terminal - zsh",
+                entries: entries,
+                now: now,
+                excludeEntryID: "curr"
+            )
+            expect(otherAppCtx == nil, "different app should not inherit Paseo history")
+
+            // 4. PromptBuilder places recent history inside userPrompt <recent_history> fence
+            let usr = PromptBuilder.userPrompt(
+                rawTranscript: "把星号改成 none 更好吗？",
+                activeApp: "Paseo - echo",
+                recentHistory: ctx
+            )
+            expect(usr.contains("<recent_history>"), "userPrompt should wrap recent history in fence")
+            expect(usr.contains("绝对不要重复输出 <recent_history> 中的任何文字"), "missing non-duplication guardrail")
+        }
+
+        print("All EchoCore tests passed (14/14).")
     }
 }

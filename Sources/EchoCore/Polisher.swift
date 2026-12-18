@@ -223,6 +223,80 @@ public enum TranscriptChunker {
     }
 }
 
+public enum RecentHistoryContext {
+    /// Extracts compact read-only recent context for short follow-up utterances in the same app.
+    /// Returns `nil` for long utterances (> `maxRawChars`), unknown app, different app, or stale history.
+    public static func build(
+        rawTranscript: String,
+        activeApp: String?,
+        entries: [HistoryEntry],
+        now: Date = Date(),
+        maxRawChars: Int = 120,
+        maxAgeSeconds: TimeInterval = 180,
+        maxItems: Int = 2,
+        maxTotalChars: Int = 200,
+        excludeEntryID: String? = nil
+    ) -> String? {
+        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxRawChars else { return nil }
+        guard let targetApp = baseAppName(from: activeApp) else { return nil }
+
+        var matched: [String] = []
+        for entry in entries {
+            if let excludeEntryID, entry.id == excludeEntryID { continue }
+            let finishedAt = entry.createdAt.addingTimeInterval(max(0, entry.durationSeconds))
+            let age = now.timeIntervalSince(finishedAt)
+            // Ignore future entries (e.g. during retryPolish on an older entry) or stale entries
+            if age < -5 { continue }
+            if age > maxAgeSeconds { break }
+
+            guard let entryApp = baseAppName(from: entry.activeApp),
+                  entryApp.caseInsensitiveCompare(targetApp) == .orderedSame
+            else {
+                continue
+            }
+
+            let text = entry.preferredText
+                .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
+                .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            matched.append(text)
+            if matched.count >= max(1, maxItems) {
+                break
+            }
+        }
+
+        guard !matched.isEmpty else { return nil }
+
+        // Present in chronological order (older -> newer) and keep the tail within maxTotalChars.
+        let combined = matched.reversed().joined(separator: "\n")
+        guard combined.count > maxTotalChars else { return combined }
+
+        let suffix = String(combined.suffix(maxTotalChars))
+        for sep in ["\n", "。", "！", "？", "，", ", "] {
+            if let range = suffix.range(of: sep) {
+                let candidate = String(suffix[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.count >= 40 {
+                    return candidate
+                }
+            }
+        }
+        return suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func baseAppName(from label: String?) -> String? {
+        guard let raw = label?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let range = raw.range(of: " - ") {
+            let prefix = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return prefix.isEmpty ? nil : prefix
+        }
+        return raw
+    }
+}
+
 public enum PromptBuilder {
     /// Fixed prefix system prompt for high Prompt Cache hit rate.
     public static func systemPrompt(vocab: Vocab) -> String {
@@ -287,7 +361,8 @@ public enum PromptBuilder {
     public static func userPrompt(
         rawTranscript: String,
         activeApp: String?,
-        precedingContext: String? = nil
+        precedingContext: String? = nil,
+        recentHistory: String? = nil
     ) -> String {
         var lines: [String] = []
         if let app = activeApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
@@ -296,6 +371,9 @@ public enum PromptBuilder {
         if let context = precedingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !context.isEmpty {
             lines.append("上文末尾（仅作上下文衔接参考，绝对不要重复输出 <context> 中的任何文字；若本段开头承接上文半句，请自然理顺句首，不要留下残缺主语或省略号）：")
             lines.append("<context>\n\(context)\n</context>")
+        } else if let recent = recentHistory?.trimmingCharacters(in: .whitespacesAndNewlines), !recent.isEmpty {
+            lines.append("同一应用刚刚的口述记录（仅供短句同音错字纠偏与专词延续参考，绝对不要重复输出 <recent_history> 中的任何文字）：")
+            lines.append("<recent_history>\n\(recent)\n</recent_history>")
         }
         lines.append("请整理以下 <transcript> 标签内的语音口述原文，只输出整理后的文本：")
         lines.append("<transcript>\n\(rawTranscript)\n</transcript>")
@@ -402,7 +480,8 @@ public final class OpenAICompatiblePolisher: Sendable {
         vocab: Vocab,
         rawTranscript: String,
         activeApp: String?,
-        precedingContext: String? = nil
+        precedingContext: String? = nil,
+        recentHistory: String? = nil
     ) -> [String: Any] {
         let cleanBase = config.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         var body: [String: Any] = [
@@ -414,7 +493,8 @@ public final class OpenAICompatiblePolisher: Sendable {
                     "content": PromptBuilder.userPrompt(
                         rawTranscript: rawTranscript,
                         activeApp: activeApp,
-                        precedingContext: precedingContext
+                        precedingContext: precedingContext,
+                        recentHistory: recentHistory
                     )
                 ]
             ],
@@ -457,6 +537,7 @@ public final class OpenAICompatiblePolisher: Sendable {
     public func polish(
         rawTranscript: String,
         activeApp: String? = nil,
+        recentHistory: String? = nil,
         onProgress: (@Sendable (PolishProgress) -> Void)? = nil
     ) async throws -> PolishResult {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -503,6 +584,7 @@ public final class OpenAICompatiblePolisher: Sendable {
                 url: url,
                 apiKey: apiKey,
                 activeApp: activeApp,
+                recentHistory: recentHistory,
                 tracker: tracker
             )
             let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
@@ -525,6 +607,7 @@ public final class OpenAICompatiblePolisher: Sendable {
                         url: url,
                         apiKey: apiKey,
                         activeApp: activeApp,
+                        recentHistory: nil,
                         tracker: tracker
                     )
                     return (chunk.index, polished)
@@ -558,6 +641,7 @@ public final class OpenAICompatiblePolisher: Sendable {
         url: URL,
         apiKey: String,
         activeApp: String?,
+        recentHistory: String?,
         tracker: ChunkProgressTracker
     ) async throws -> String {
         try Task.checkCancellation()
@@ -567,7 +651,8 @@ public final class OpenAICompatiblePolisher: Sendable {
             vocab: vocab,
             rawTranscript: chunk.text,
             activeApp: activeApp,
-            precedingContext: chunk.precedingContext
+            precedingContext: chunk.precedingContext,
+            recentHistory: recentHistory
         )
 
         var request = URLRequest(url: url)
