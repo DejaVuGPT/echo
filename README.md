@@ -13,6 +13,11 @@
 - `~/.config/echo/history/entries.jsonl`：最近 20 条转写记录（含 ASR 原文与整理稿）
 - `~/.config/echo/recordings/`：最近 5 条临时录音 WAV 留底，防止网络异常丢稿
 
+## 文档与脚本
+
+- [AGENTS.md](./AGENTS.md)：仓库定位、工程边界与交付验证清单
+- [docs/design.md](./docs/design.md)：架构、长录音 `server_vad` 容错、双层词表与 Wanda Cloud 复用边界
+
 ## 开发、测试与打包（无需 Xcode 工程）
 
 ```bash
@@ -27,6 +32,9 @@ swift run echo-cli polish "呃那个我今天试一下 Echo 和 WandaBot 的联�
 
 # 回放 16kHz 单声道 WAV/PCM 音频全链路实测
 swift run echo-cli replay --verbose /path/to/sample.wav
+
+# 批量回放样本录音对比 Typeless 输出（生成 build/benchmark-report.md）
+./scripts/benchmark-samples.py ~/Sync/Typeless/samples
 
 # 编译打包 build/Echo.app
 ./scripts/build-app.sh
