@@ -15,6 +15,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let overlay = WaveformOverlayController()
     private let audioCapture = AudioCapture()
+    private let audioMuteController = AudioMuteController()
     private var hotkeyManager: HotkeyManager?
 
     private var config: EchoConfig = EchoConfig()
@@ -45,6 +46,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         polishingTask?.cancel()
         hotkeyManager?.unregister()
         audioCapture.stop()
+        audioMuteController.restoreIfNeeded()
     }
 
     private func reloadConfig() {
@@ -145,7 +147,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
+        let frontApp = ActiveWindowContext.currentLabel()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -188,12 +190,16 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.state = .recording(startedAt: now)
                 self.overlay.showRecording()
                 SoundFeedback.play(.start, enabled: self.config.interactionSounds)
+                if self.config.muteBackgroundAudio {
+                    self.audioMuteController.muteForRecording(delayMs: self.config.interactionSounds ? 140 : 0)
+                }
                 self.hotkeyManager?.registerCancelEscape { [weak self] in
                     self?.cancelActiveSession()
                 }
                 self.updateStatusBarAppearance()
                 self.startElapsedTimer(since: now)
             } catch {
+                self.audioMuteController.restoreIfNeeded()
                 await pipe.cancel()
                 self.pipeline = nil
                 self.state = .idle
@@ -220,6 +226,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         audioCapture.stop { finalChunk in
             Task { await pipe.appendAudio(finalChunk) }
         }
+        audioMuteController.restoreIfNeeded()
 
         SoundFeedback.play(.stop, enabled: config.interactionSounds)
         state = .polishing
@@ -291,6 +298,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .recording:
             stopElapsedTimer()
             audioCapture.stop()
+            audioMuteController.restoreIfNeeded()
             let pipe = pipeline
             pipeline = nil
             state = .idle
@@ -404,6 +412,11 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let historyDirItem = NSMenuItem(title: "打开历史与录音目录", action: #selector(openConfigDirectory), keyEquivalent: "")
         historyDirItem.target = self
         menu.addItem(historyDirItem)
+
+        let muteItem = NSMenuItem(title: "录音时自动静音背景声音", action: #selector(toggleMuteBackgroundAudio), keyEquivalent: "")
+        muteItem.target = self
+        muteItem.state = config.muteBackgroundAudio ? .on : .off
+        menu.addItem(muteItem)
 
         let launchItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self
@@ -551,6 +564,21 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openConfigDirectory() {
         NSWorkspace.shared.open(EchoPaths.configDirectory)
+    }
+
+    @objc private func toggleMuteBackgroundAudio() {
+        reloadConfig()
+        config.muteBackgroundAudio.toggle()
+        if !config.muteBackgroundAudio {
+            audioMuteController.restoreIfNeeded()
+        } else if case .recording = state {
+            audioMuteController.muteForRecording(delayMs: 0)
+        }
+        do {
+            try ConfigLoader.save(config)
+        } catch {
+            overlay.showToast("保存静音设置失败：\(error.localizedDescription)", isError: true, duration: 2.5)
+        }
     }
 
     @objc private func toggleLaunchAtLogin() {

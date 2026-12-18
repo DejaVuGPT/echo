@@ -27,5 +27,7 @@
   "historyLimit": 20,
   "keepAudioRecordings": 5,
   "pasteRestoreDelayMs": 150,
-  "fallbackToRawOnPolishError": true
+  "fallbackToRawOnPolishError": true,
+  "interactionSounds": false,
+  "muteBackgroundAudio": true
 }

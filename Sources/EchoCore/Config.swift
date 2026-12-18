@@ -120,6 +120,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public var pasteRestoreDelayMs: Int
     public var fallbackToRawOnPolishError: Bool
     public var interactionSounds: Bool
+    public var muteBackgroundAudio: Bool
 
     public init(
         asr: ASRConfig = ASRConfig(),
@@ -130,7 +131,8 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         keepAudioRecordings: Int = 5,
         pasteRestoreDelayMs: Int = 150,
         fallbackToRawOnPolishError: Bool = true,
-        interactionSounds: Bool = false
+        interactionSounds: Bool = false,
+        muteBackgroundAudio: Bool = true
     ) {
         self.asr = asr
         self.llm = llm
@@ -141,6 +143,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.pasteRestoreDelayMs = pasteRestoreDelayMs
         self.fallbackToRawOnPolishError = fallbackToRawOnPolishError
         self.interactionSounds = interactionSounds
+        self.muteBackgroundAudio = muteBackgroundAudio
     }
 
     public init(from decoder: Decoder) throws {
@@ -155,6 +158,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.pasteRestoreDelayMs = try c.decodeIfPresent(Int.self, forKey: .pasteRestoreDelayMs) ?? defaults.pasteRestoreDelayMs
         self.fallbackToRawOnPolishError = try c.decodeIfPresent(Bool.self, forKey: .fallbackToRawOnPolishError) ?? defaults.fallbackToRawOnPolishError
         self.interactionSounds = try c.decodeIfPresent(Bool.self, forKey: .interactionSounds) ?? defaults.interactionSounds
+        self.muteBackgroundAudio = try c.decodeIfPresent(Bool.self, forKey: .muteBackgroundAudio) ?? defaults.muteBackgroundAudio
     }
 
     public var resolvedVocabURL: URL {

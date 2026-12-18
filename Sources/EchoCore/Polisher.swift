@@ -223,6 +223,38 @@ public enum PromptBuilder {
         return sections.joined(separator: "\n\n")
     }
 
+    public static func formatActiveAppContext(
+        appName: String?,
+        windowTitle: String?,
+        maxTitleChars: Int = 80
+    ) -> String? {
+        func normalize(_ raw: String?) -> String {
+            guard let raw else { return "" }
+            return raw
+                .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
+                .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let app = normalize(appName)
+        let title = normalize(windowTitle)
+        guard !app.isEmpty else {
+            return title.isEmpty ? nil : truncate(title, maxChars: maxTitleChars)
+        }
+        guard !title.isEmpty, title.caseInsensitiveCompare(app) != .orderedSame else {
+            return app
+        }
+        let clipped = truncate(title, maxChars: maxTitleChars)
+        return "\(app) - \(clipped)"
+    }
+
+    private static func truncate(_ text: String, maxChars: Int) -> String {
+        let limit = max(8, maxChars)
+        guard text.count > limit else { return text }
+        let prefix = String(text.prefix(limit - 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(prefix)…"
+    }
+
     public static func userPrompt(
         rawTranscript: String,
         activeApp: String?,

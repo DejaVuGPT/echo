@@ -230,6 +230,7 @@ struct EchoTestsMain {
             """
             let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
             expect(decoded.interactionSounds == false, "interactionSounds should default to false")
+            expect(decoded.muteBackgroundAudio == true, "muteBackgroundAudio should default to true")
             expect(decoded.llm.chunkPolishThresholdChars == 500, "chunkPolishThresholdChars default mismatch")
             expect(decoded.llm.chunkTargetChars == 450, "chunkTargetChars default mismatch")
             expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
@@ -285,6 +286,26 @@ struct EchoTestsMain {
             expect(userContent.contains("<context>\n上一句上下文。\n</context>"), "missing preceding context fence")
         }
 
-        print("All EchoCore tests passed (12/12).")
+        runTest("promptBuilderFormatsActiveAppWindowTitle") {
+            expect(
+                PromptBuilder.formatActiveAppContext(appName: "Cursor", windowTitle: "Polisher.swift — echo") == "Cursor - Polisher.swift — echo",
+                "app + title formatting mismatch"
+            )
+            expect(
+                PromptBuilder.formatActiveAppContext(appName: "WeChat", windowTitle: "wechat") == "WeChat",
+                "duplicate window title matching app name should collapse"
+            )
+            expect(
+                PromptBuilder.formatActiveAppContext(appName: "WeChat", windowTitle: "   \n  ") == "WeChat",
+                "blank title should fall back to app name"
+            )
+            let longTitle = "这是一个非常长的窗口标题用于测试轻量上下文截断逻辑是否能够稳定控制在限定字符数以内不会污染提示词"
+            let formatted = PromptBuilder.formatActiveAppContext(appName: "Chrome", windowTitle: "  \(longTitle)\n第二行  ", maxTitleChars: 20)
+            expect(formatted?.hasPrefix("Chrome - ") == true, "missing Chrome prefix")
+            expect(formatted?.hasSuffix("…") == true, "long title should truncate with ellipsis")
+            expect((formatted?.count ?? 0) <= "Chrome - ".count + 20, "truncated length exceeded limit")
+        }
+
+        print("All EchoCore tests passed (13/13).")
     }
 }
