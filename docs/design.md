@@ -47,7 +47,22 @@ Option+E (Carbon RegisterEventHotKey)
 - 权限固化：CommandLineTools 环境下 `scripts/build-app.sh` 默认使用 ad-hoc 签名（`-`）。日常高频在 MacBook 迭代时，建议在钥匙串创建本地自签名证书（如 `Echo Dev`）并通过 `ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/build-app.sh` 固定签名，避免每次重编后 macOS 要求重新勾选「麦克风」与「辅助功能」权限。
 - 双机分工：90% 编码、单测、CLI 回放评测与打包在 Mac Studio 完成，通过 `scripts/deploy-macbook.sh` 经 `rsync` 同步 `build/Echo.app` 到 MacBook 的 `/Applications/` 做真机手感验证。
 
-## 6. 与 Wanda Cloud 未来服务端的复用边界
+## 6. 实测基线与路由备忘（2026-12-19，20 条 Typeless 样本约 30 分钟实测）
+
+- 全链路稳定性：20 条样本（短句 4～11s、中等 18～45s、长口述 3～8 分钟）通过 `server_vad` 零断流完成，ASR 收尾平均约 246 ms（长口述同样稳定在 150～450 ms）。
+- 润色模型选型实测：
+  - `ollama-cloud` 的 `deepseek-v4.1-flash`（`think: false`，复用 `URLSession`）：短句约 1.4～2.0 s，3～4 分钟长稿约 2.5～7.6 s，8 分钟长稿约 14 s；自然口语语气保持最好，不扩写、无公文腔，作为默认主力。
+  - 同账号百炼 `qwen-flash`（`enable_thinking: false`）：速度快 2～3 倍（短句 ~0.6 s，3.4 分钟长稿 ~3.5 s），但容易改出明显书面/公文腔，仅作备选。
+- 网络与代理路由：
+  - `dashscope.aliyuncs.com` 走国内直连（TLS ~75 ms，首包 ~110 ms）。
+  - `ollama.com` 走海外代理（TLS ~750 ms），代码层通过复用静态 `URLSession`（HTTP/2 Keep-Alive）免去重复握手。
+  - 若后续改用官方直连 `api.deepseek.com`，需在 Clash 规则中将 `api.deepseek.com` 设为 `DIRECT`（实测默认规则会绕海外节点，首包多花 1～2 秒）。
+- MacBook 首次接手试用清单：
+  1. 同步 `build/Echo.app` 到 MacBook 的 `/Applications/Echo.app`（可用 `scripts/deploy-macbook.sh`）。
+  2. 将 `~/.config/echo/config.json`（`chmod 600`）与 `~/.config/echo/vocab.txt` 同步到 MacBook 同路径。
+  3. 双击启动，授予「麦克风」与「辅助功能」权限，按 `Option+E` 开始/结束录音验证手感。
+
+## 7. 与 Wanda Cloud 未来服务端的复用边界
 
 Wanda Cloud（M2.7）入站语音转写面向微信语音条与海外 Telegram `.ogg`，场景是完整语音文件预处理而非实时流式输入，技术栈为宿主机 Node.js >= 24 内部 HTTP/UDS 服务（不作为模型可调用 MCP 暴露，真实上游 Key 留在宿主机并接入 `gateway` 账本计费）。
 
