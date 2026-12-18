@@ -51,7 +51,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
 
 - 全链路稳定性：20 条样本（短句 4～11s、中等 18～45s、长口述 3～8 分钟）通过 `server_vad` 零断流完成，ASR 收尾平均约 246 ms（长口述同样稳定在 150～450 ms）。
 - 润色模型选型实测：
-  - `ollama-cloud` 的 `deepseek-v4.1-flash`（`think: false`，复用 `URLSession`）：短句约 1.4～2.0 s，3～4 分钟长稿约 2.5～7.6 s，8 分钟长稿约 14 s；自然口语语气保持最好，不扩写、无公文腔，作为默认主力。
+  - `ollama-cloud` 的 `deepseek-v4.1-flash`（`reasoning_effort: "none"`，复用 `URLSession`）：注意 Ollama 的 OpenAI 兼容端点 `/v1/chat/completions` 会忽略 `think: false`，必须传 `reasoning_effort: "none"` 才能真正关闭思考。7 条样本 A/B/C 实测显示，`none` 平均耗时 `5.21 s`（339 tok，3 分钟长稿 3.2～5.1 s），而 `low` / `high` 分别耗时 `11.51 s`（2276 tok）与 `9.56 s`（1603 tok）且纠错质量几乎打平；因此默认设为 `reasoningEffort: "none"`（可在 `config.json` 切换 `"low"` / `"high"`）。
   - 同账号百炼 `qwen-flash`（`enable_thinking: false`）：速度快 2～3 倍（短句 ~0.6 s，3.4 分钟长稿 ~3.5 s），但容易改出明显书面/公文腔，仅作备选。
 - 网络与代理路由：
   - `dashscope.aliyuncs.com` 走国内直连（TLS ~75 ms，首包 ~110 ms）。

@@ -422,15 +422,34 @@ public final class OpenAICompatiblePolisher: Sendable {
             "stream": true
         ]
 
-        if config.disableThinking {
-            let lowerBase = cleanBase.lowercased()
-            if lowerBase.contains("ollama.com") || lowerBase.contains("localhost") || lowerBase.contains("127.0.0.1") {
-                body["think"] = false
-            } else if lowerBase.contains("dashscope") {
-                body["enable_thinking"] = false
-            } else if lowerBase.contains("deepseek.com") {
-                body["thinking"] = ["type": "disabled"]
+        let effort = config.reasoningEffort
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let lowerBase = cleanBase.lowercased()
+        if lowerBase.contains("ollama.com") || lowerBase.contains("localhost") || lowerBase.contains("127.0.0.1") {
+            // Ollama's OpenAI-compatible `/v1/chat/completions` ignores `think` and honors `reasoning_effort`.
+            if !effort.isEmpty {
+                body["reasoning_effort"] = effort
+            } else if config.disableThinking {
+                body["reasoning_effort"] = "none"
             }
+        } else if lowerBase.contains("dashscope") {
+            if effort == "none" || (effort.isEmpty && config.disableThinking) {
+                body["enable_thinking"] = false
+            } else if !effort.isEmpty {
+                body["enable_thinking"] = true
+                body["reasoning_effort"] = effort
+            }
+        } else if lowerBase.contains("deepseek.com") {
+            if effort == "none" || (effort.isEmpty && config.disableThinking) {
+                body["thinking"] = ["type": "disabled"]
+                body["reasoning_effort"] = "none"
+            } else if !effort.isEmpty {
+                body["thinking"] = ["type": "enabled"]
+                body["reasoning_effort"] = effort
+            }
+        } else if !effort.isEmpty {
+            body["reasoning_effort"] = effort
         }
         return body
     }

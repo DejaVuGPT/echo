@@ -56,7 +56,8 @@ struct EchoCLI {
         print("词表文件：\(config.resolvedVocabURL.path)（词条 \(vocab.terms.count) 个，纠错映射 \(vocab.mappings.count) 条）")
         print("ASR 节点：\(config.asr.endpoint)")
         print("ASR Key：\(asrKey.isEmpty ? "未配置（请填 config.json asr.apiKey 或环境变量 \(config.asr.apiKeyEnv)）" : "已配置（长度 \(asrKey.count)）")")
-        print("LLM 节点：\(config.llm.baseUrl) · 模型 \(config.llm.model) · 关思考=\(config.llm.disableThinking)")
+        let effortDisplay = config.llm.reasoningEffort.isEmpty ? "default" : config.llm.reasoningEffort
+        print("LLM 节点：\(config.llm.baseUrl) · 模型 \(config.llm.model) · 推理档位=\(effortDisplay)")
         print("LLM Key：\(llmKey.isEmpty ? "未配置（请填 config.json llm.apiKey 或环境变量 \(config.llm.apiKeyEnv)）" : "已配置（长度 \(llmKey.count)）")")
         print("全局热键：\(config.hotkey.modifiers.joined(separator: "+"))+\(config.hotkey.key.uppercased())")
     }

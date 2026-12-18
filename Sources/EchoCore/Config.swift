@@ -41,6 +41,7 @@ public struct LLMConfig: Codable, Equatable, Sendable {
     public var apiKey: String
     public var apiKeyEnv: String
     public var disableThinking: Bool
+    public var reasoningEffort: String
     public var temperature: Double
     public var timeoutSeconds: Double
     public var minCharsToPolish: Int
@@ -55,6 +56,7 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         apiKey: String = "",
         apiKeyEnv: String = "OLLAMA_API_KEY",
         disableThinking: Bool = true,
+        reasoningEffort: String? = nil,
         temperature: Double = 0.1,
         timeoutSeconds: Double = 120,
         minCharsToPolish: Int = 4,
@@ -68,6 +70,7 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         self.apiKey = apiKey
         self.apiKeyEnv = apiKeyEnv
         self.disableThinking = disableThinking
+        self.reasoningEffort = reasoningEffort ?? (disableThinking ? "none" : "")
         self.temperature = temperature
         self.timeoutSeconds = timeoutSeconds
         self.minCharsToPolish = minCharsToPolish
@@ -85,6 +88,11 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
         self.apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv
         self.disableThinking = try c.decodeIfPresent(Bool.self, forKey: .disableThinking) ?? defaults.disableThinking
+        if let explicitEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) {
+            self.reasoningEffort = explicitEffort
+        } else {
+            self.reasoningEffort = self.disableThinking ? "none" : ""
+        }
         self.temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? defaults.temperature
         self.timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
         self.minCharsToPolish = try c.decodeIfPresent(Int.self, forKey: .minCharsToPolish) ?? defaults.minCharsToPolish

@@ -231,6 +231,7 @@ struct EchoTestsMain {
             let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
             expect(decoded.interactionSounds == false, "interactionSounds should default to false")
             expect(decoded.muteBackgroundAudio == true, "muteBackgroundAudio should default to true")
+            expect(decoded.llm.reasoningEffort == "none", "legacy disableThinking=true should default reasoningEffort to none")
             expect(decoded.llm.chunkPolishThresholdChars == 1200, "chunkPolishThresholdChars default mismatch")
             expect(decoded.llm.chunkTargetChars == 850, "chunkTargetChars default mismatch")
             expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
@@ -268,7 +269,16 @@ struct EchoTestsMain {
                 rawTranscript: "测试",
                 activeApp: nil
             )
-            expect((ollamaBody["think"] as? Bool) == false, "ollama should set think=false")
+            expect((ollamaBody["reasoning_effort"] as? String) == "none", "ollama should set reasoning_effort=none")
+            expect(ollamaBody["think"] == nil, "ollama OpenAI-compatible endpoint should not rely on ignored think field")
+
+            let ollamaLowBody = OpenAICompatiblePolisher.buildRequestBody(
+                config: LLMConfig(baseUrl: "https://ollama.com/v1", model: "deepseek-v4.1-flash", reasoningEffort: "low"),
+                vocab: vocab,
+                rawTranscript: "测试",
+                activeApp: nil
+            )
+            expect((ollamaLowBody["reasoning_effort"] as? String) == "low", "ollama should pass explicit reasoning_effort=low")
 
             let dashBody = OpenAICompatiblePolisher.buildRequestBody(
                 config: LLMConfig(baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-flash", disableThinking: true),
@@ -287,6 +297,17 @@ struct EchoTestsMain {
             )
             let thinkingDict = deepseekBody["thinking"] as? [String: String]
             expect(thinkingDict?["type"] == "disabled", "deepseek.com should set thinking.type=disabled")
+            expect((deepseekBody["reasoning_effort"] as? String) == "none", "deepseek.com should set reasoning_effort=none")
+
+            let deepseekLowBody = OpenAICompatiblePolisher.buildRequestBody(
+                config: LLMConfig(baseUrl: "https://api.deepseek.com", model: "deepseek-flash", reasoningEffort: "low"),
+                vocab: vocab,
+                rawTranscript: "测试",
+                activeApp: nil
+            )
+            let lowThinking = deepseekLowBody["thinking"] as? [String: String]
+            expect(lowThinking?["type"] == "enabled", "deepseek.com low effort should enable thinking")
+            expect((deepseekLowBody["reasoning_effort"] as? String) == "low", "deepseek.com should pass reasoning_effort=low")
 
             let messages = deepseekBody["messages"] as? [[String: String]]
             let userContent = messages?.last?["content"] ?? ""

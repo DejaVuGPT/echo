@@ -15,6 +15,7 @@
     "apiKey": "",
     "apiKeyEnv": "OLLAMA_API_KEY",
     "disableThinking": true,
+    "reasoningEffort": "none",
     "temperature": 0.1,
     "timeoutSeconds": 120,
     "minCharsToPolish": 4
