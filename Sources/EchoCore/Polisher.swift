@@ -25,11 +25,172 @@ public struct PolishResult: Sendable {
     public let text: String
     public let latencyMs: Int
     public let skipped: Bool
+    public let chunkCount: Int
 
-    public init(text: String, latencyMs: Int, skipped: Bool = false) {
+    public init(text: String, latencyMs: Int, skipped: Bool = false, chunkCount: Int = 1) {
         self.text = text
         self.latencyMs = latencyMs
         self.skipped = skipped
+        self.chunkCount = chunkCount
+    }
+}
+
+public struct PolishProgress: Sendable, Equatable {
+    public let generatedChars: Int
+    public let totalSourceChars: Int
+    public let previewText: String
+    public let chunkCount: Int
+    public let completedChunks: Int
+
+    public init(
+        generatedChars: Int,
+        totalSourceChars: Int,
+        previewText: String,
+        chunkCount: Int,
+        completedChunks: Int
+    ) {
+        self.generatedChars = generatedChars
+        self.totalSourceChars = totalSourceChars
+        self.previewText = previewText
+        self.chunkCount = chunkCount
+        self.completedChunks = completedChunks
+    }
+}
+
+public struct TranscriptChunk: Sendable, Equatable {
+    public let index: Int
+    public let text: String
+    public let precedingContext: String?
+
+    public init(index: Int, text: String, precedingContext: String?) {
+        self.index = index
+        self.text = text
+        self.precedingContext = precedingContext
+    }
+}
+
+public enum TranscriptChunker {
+    /// Splits long transcripts into balanced sentence-aligned chunks for concurrent polishing.
+    public static func split(
+        _ rawText: String,
+        thresholdChars: Int = 500,
+        targetChars: Int = 450
+    ) -> [TranscriptChunk] {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        guard thresholdChars > 0, trimmed.count >= thresholdChars else {
+            return [TranscriptChunk(index: 0, text: trimmed, precedingContext: nil)]
+        }
+
+        let safeTarget = max(200, targetChars)
+        let desiredCount = max(2, Int(round(Double(trimmed.count) / Double(safeTarget))))
+        let balancedTarget = max(200, (trimmed.count + desiredCount - 1) / desiredCount)
+
+        let units = splitIntoUnits(trimmed, maxUnitChars: Int(Double(balancedTarget) * 1.25))
+        guard units.count > 1 else {
+            return [TranscriptChunk(index: 0, text: trimmed, precedingContext: nil)]
+        }
+
+        var buckets: [String] = []
+        var current = ""
+        for unit in units {
+            if !current.isEmpty && (current.count + unit.count) > balancedTarget {
+                buckets.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
+                current = unit
+            } else {
+                current += unit
+            }
+        }
+        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty {
+            buckets.append(remainder)
+        }
+
+        // Merge tiny orphan trailing chunk back into the previous bucket
+        if buckets.count >= 2, let last = buckets.last, last.count < 140 {
+            let tail = buckets.removeLast()
+            buckets[buckets.count - 1] += tail
+        }
+
+        if buckets.count <= 1 {
+            return [TranscriptChunk(index: 0, text: trimmed, precedingContext: nil)]
+        }
+
+        return buckets.enumerated().map { idx, body in
+            let context: String? = idx > 0 ? tailContext(from: buckets[idx - 1], maxChars: 110) : nil
+            return TranscriptChunk(index: idx, text: body, precedingContext: context)
+        }
+    }
+
+    private static func splitIntoUnits(_ text: String, maxUnitChars: Int) -> [String] {
+        let primaryBreaks: Set<Character> = ["。", "！", "？", "\n"]
+        let secondaryBreaks: Set<Character> = ["，", "；", "、", ",", ";"]
+
+        let sentences = splitByDelimiters(text, primary: primaryBreaks, allowASCIIEndPunct: true)
+        var result: [String] = []
+        for sentence in sentences {
+            if sentence.count <= maxUnitChars {
+                result.append(sentence)
+            } else {
+                let subParts = splitByDelimiters(sentence, primary: secondaryBreaks, allowASCIIEndPunct: false)
+                for part in subParts {
+                    if part.count <= maxUnitChars {
+                        result.append(part)
+                    } else {
+                        // Last-resort fixed slice for unpunctuated long run-on speech
+                        var start = part.startIndex
+                        while start < part.endIndex {
+                            let end = part.index(start, offsetBy: maxUnitChars, limitedBy: part.endIndex) ?? part.endIndex
+                            result.append(String(part[start..<end]))
+                            start = end
+                        }
+                    }
+                }
+            }
+        }
+        return result.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private static func splitByDelimiters(
+        _ text: String,
+        primary: Set<Character>,
+        allowASCIIEndPunct: Bool
+    ) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        let chars = Array(text)
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            current.append(ch)
+            let isPrimary = primary.contains(ch)
+            let isASCIIEnd: Bool = allowASCIIEndPunct
+                && (ch == "." || ch == "!" || ch == "?")
+                && (i + 1 == chars.count || chars[i + 1] == " " || chars[i + 1] == "\n")
+            if isPrimary || isASCIIEnd {
+                parts.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty {
+            parts.append(current)
+        }
+        return parts
+    }
+
+    private static func tailContext(from previousChunk: String, maxChars: Int) -> String {
+        let clean = previousChunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count > maxChars else { return clean }
+        let suffix = String(clean.suffix(maxChars))
+        // Start cleanly after the first sentence/comma boundary if possible
+        for sep in ["。", "！", "？", "\n", "，", ", "] {
+            if let range = suffix.range(of: sep) {
+                let candidate = String(suffix[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.count >= 24 {
+                    return candidate
+                }
+            }
+        }
+        return suffix
     }
 }
 
@@ -62,10 +223,18 @@ public enum PromptBuilder {
         return sections.joined(separator: "\n\n")
     }
 
-    public static func userPrompt(rawTranscript: String, activeApp: String?) -> String {
+    public static func userPrompt(
+        rawTranscript: String,
+        activeApp: String?,
+        precedingContext: String? = nil
+    ) -> String {
         var lines: [String] = []
         if let app = activeApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
             lines.append("当前输入场景（前台应用）：\(app)")
+        }
+        if let context = precedingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !context.isEmpty {
+            lines.append("上文末尾（仅作上下文衔接参考，绝对不要重复输出 <context> 中的任何文字）：")
+            lines.append("<context>\n\(context)\n</context>")
         }
         lines.append("请整理以下 <transcript> 标签内的语音口述原文，只输出整理后的文本：")
         lines.append("<transcript>\n\(rawTranscript)\n</transcript>")
@@ -102,12 +271,60 @@ public enum SSEChunkParser {
     }
 }
 
+private final class ChunkProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let totalSourceChars: Int
+    private let chunkCount: Int
+    private var buffers: [String]
+    private var completedSet: Set<Int> = []
+    private let onProgress: (@Sendable (PolishProgress) -> Void)?
+
+    init(totalSourceChars: Int, chunkCount: Int, onProgress: (@Sendable (PolishProgress) -> Void)?) {
+        self.totalSourceChars = totalSourceChars
+        self.chunkCount = chunkCount
+        self.buffers = Array(repeating: "", count: chunkCount)
+        self.onProgress = onProgress
+    }
+
+    func append(_ piece: String, forChunk index: Int) {
+        guard !piece.isEmpty else { return }
+        lock.lock()
+        buffers[index] += piece
+        let snapshot = makeProgressLocked(preferredChunk: index)
+        lock.unlock()
+        onProgress?(snapshot)
+    }
+
+    func markCompleted(chunk index: Int, finalText: String) {
+        lock.lock()
+        buffers[index] = finalText
+        completedSet.insert(index)
+        let snapshot = makeProgressLocked(preferredChunk: index)
+        lock.unlock()
+        onProgress?(snapshot)
+    }
+
+    private func makeProgressLocked(preferredChunk: Int) -> PolishProgress {
+        let totalGen = buffers.reduce(0) { $0 + $1.count }
+        let preview = buffers[preferredChunk].isEmpty
+            ? (buffers.last(where: { !$0.isEmpty }) ?? "")
+            : buffers[preferredChunk]
+        return PolishProgress(
+            generatedChars: totalGen,
+            totalSourceChars: totalSourceChars,
+            previewText: preview,
+            chunkCount: chunkCount,
+            completedChunks: completedSet.count
+        )
+    }
+}
+
 public final class OpenAICompatiblePolisher: Sendable {
     private static let sharedSession: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 300
-        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: cfg)
     }()
 
@@ -119,13 +336,55 @@ public final class OpenAICompatiblePolisher: Sendable {
         self.vocab = vocab
     }
 
-    public func polish(rawTranscript: String, activeApp: String? = nil) async throws -> PolishResult {
+    public static func buildRequestBody(
+        config: LLMConfig,
+        vocab: Vocab,
+        rawTranscript: String,
+        activeApp: String?,
+        precedingContext: String? = nil
+    ) -> [String: Any] {
+        let cleanBase = config.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        var body: [String: Any] = [
+            "model": config.model,
+            "messages": [
+                ["role": "system", "content": PromptBuilder.systemPrompt(vocab: vocab)],
+                [
+                    "role": "user",
+                    "content": PromptBuilder.userPrompt(
+                        rawTranscript: rawTranscript,
+                        activeApp: activeApp,
+                        precedingContext: precedingContext
+                    )
+                ]
+            ],
+            "temperature": config.temperature,
+            "stream": true
+        ]
+
+        if config.disableThinking {
+            let lowerBase = cleanBase.lowercased()
+            if lowerBase.contains("ollama.com") || lowerBase.contains("localhost") || lowerBase.contains("127.0.0.1") {
+                body["think"] = false
+            } else if lowerBase.contains("dashscope") {
+                body["enable_thinking"] = false
+            } else if lowerBase.contains("deepseek.com") {
+                body["thinking"] = ["type": "disabled"]
+            }
+        }
+        return body
+    }
+
+    public func polish(
+        rawTranscript: String,
+        activeApp: String? = nil,
+        onProgress: (@Sendable (PolishProgress) -> Void)? = nil
+    ) async throws -> PolishResult {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return PolishResult(text: "", latencyMs: 0, skipped: true)
+            return PolishResult(text: "", latencyMs: 0, skipped: true, chunkCount: 1)
         }
         if !config.enabled || trimmed.count < config.minCharsToPolish {
-            return PolishResult(text: trimmed, latencyMs: 0, skipped: true)
+            return PolishResult(text: trimmed, latencyMs: 0, skipped: true, chunkCount: 1)
         }
 
         let apiKey = config.resolvedAPIKey()
@@ -138,24 +397,98 @@ public final class OpenAICompatiblePolisher: Sendable {
             throw PolishError.invalidEndpoint(config.baseUrl)
         }
 
-        var body: [String: Any] = [
-            "model": config.model,
-            "messages": [
-                ["role": "system", "content": PromptBuilder.systemPrompt(vocab: vocab)],
-                ["role": "user", "content": PromptBuilder.userPrompt(rawTranscript: trimmed, activeApp: activeApp)]
-            ],
-            "temperature": config.temperature,
-            "stream": true
-        ]
+        let chunks = TranscriptChunker.split(
+            trimmed,
+            thresholdChars: config.chunkPolishThresholdChars,
+            targetChars: config.chunkTargetChars
+        )
+        let startedAt = Date()
+        let tracker = ChunkProgressTracker(
+            totalSourceChars: trimmed.count,
+            chunkCount: chunks.count,
+            onProgress: onProgress
+        )
 
-        if config.disableThinking {
-            let lowerBase = cleanBase.lowercased()
-            if lowerBase.contains("ollama.com") || lowerBase.contains("localhost") || lowerBase.contains("127.0.0.1") {
-                body["think"] = false
-            } else if lowerBase.contains("dashscope") {
-                body["enable_thinking"] = false
+        onProgress?(PolishProgress(
+            generatedChars: 0,
+            totalSourceChars: trimmed.count,
+            previewText: "",
+            chunkCount: chunks.count,
+            completedChunks: 0
+        ))
+
+        if chunks.count == 1 {
+            let text = try await polishSingleChunk(
+                chunks[0],
+                url: url,
+                apiKey: apiKey,
+                activeApp: activeApp,
+                tracker: tracker
+            )
+            let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            return PolishResult(text: text, latencyMs: latencyMs, skipped: false, chunkCount: 1)
+        }
+
+        let maxConcurrency = max(1, min(config.maxConcurrentChunks, chunks.count))
+        var orderedResults = Array(repeating: "", count: chunks.count)
+
+        try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            var nextIndex = 0
+
+            func enqueueNext() {
+                guard nextIndex < chunks.count else { return }
+                let chunk = chunks[nextIndex]
+                nextIndex += 1
+                group.addTask { [self] in
+                    let polished = try await self.polishSingleChunk(
+                        chunk,
+                        url: url,
+                        apiKey: apiKey,
+                        activeApp: activeApp,
+                        tracker: tracker
+                    )
+                    return (chunk.index, polished)
+                }
+            }
+
+            for _ in 0..<maxConcurrency {
+                enqueueNext()
+            }
+
+            while let (idx, text) = try await group.next() {
+                orderedResults[idx] = text
+                enqueueNext()
             }
         }
+
+        let combined = orderedResults
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        guard !combined.isEmpty else {
+            throw PolishError.emptyResponse
+        }
+
+        let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        return PolishResult(text: combined, latencyMs: latencyMs, skipped: false, chunkCount: chunks.count)
+    }
+
+    private func polishSingleChunk(
+        _ chunk: TranscriptChunk,
+        url: URL,
+        apiKey: String,
+        activeApp: String?,
+        tracker: ChunkProgressTracker
+    ) async throws -> String {
+        try Task.checkCancellation()
+
+        let body = Self.buildRequestBody(
+            config: config,
+            vocab: vocab,
+            rawTranscript: chunk.text,
+            activeApp: activeApp,
+            precedingContext: chunk.precedingContext
+        )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -165,7 +498,6 @@ public final class OpenAICompatiblePolisher: Sendable {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
-        let startedAt = Date()
         let (bytes, response) = try await Self.sharedSession.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw PolishError.emptyResponse
@@ -185,13 +517,16 @@ public final class OpenAICompatiblePolisher: Sendable {
         let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
         if contentType.contains("text/event-stream") {
             for try await line in bytes.lines {
+                try Task.checkCancellation()
                 if let piece = SSEChunkParser.extractDeltaContent(from: line) {
                     collected += piece
+                    tracker.append(piece, forChunk: chunk.index)
                 }
             }
         } else {
             var fullData = Data()
             for try await byte in bytes {
+                try Task.checkCancellation()
                 fullData.append(byte)
             }
             if let obj = try? JSONSerialization.jsonObject(with: fullData) as? [String: Any],
@@ -199,6 +534,7 @@ public final class OpenAICompatiblePolisher: Sendable {
                let message = choices.first?["message"] as? [String: Any],
                let content = message["content"] as? String {
                 collected = content
+                tracker.append(content, forChunk: chunk.index)
             }
         }
 
@@ -208,8 +544,8 @@ public final class OpenAICompatiblePolisher: Sendable {
             throw PolishError.emptyResponse
         }
 
-        let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
-        return PolishResult(text: cleaned, latencyMs: latencyMs, skipped: false)
+        tracker.markCompleted(chunk: chunk.index, finalText: cleaned)
+        return cleaned
     }
 
     private func stripWrappingTranscriptTags(_ text: String) -> String {

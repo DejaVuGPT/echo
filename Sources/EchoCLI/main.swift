@@ -85,7 +85,8 @@ struct EchoCLI {
         let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: vocab)
         let result = try await polisher.polish(rawTranscript: raw, activeApp: activeApp)
 
-        print("耗时：\(result.latencyMs) ms\(result.skipped ? "（已跳过润色）" : "")")
+        let chunkInfo = result.chunkCount > 1 ? "（\(result.chunkCount) 段并发）" : ""
+        print("耗时：\(result.latencyMs) ms\(chunkInfo)\(result.skipped ? "（已跳过润色）" : "")")
         print("结果：\n\(result.text)")
     }
 
@@ -150,7 +151,8 @@ struct EchoCLI {
         print("\n=== ASR 原文（收尾等待 \(completion.entry.asrLatencyMs ?? 0) ms） ===")
         print(completion.entry.rawText)
         if !noPolish {
-            print("\n=== 润色结果（耗时 \(completion.entry.polishLatencyMs ?? 0) ms\(completion.usedRawFallback ? "，润色失败已回退原文" : "")） ===")
+            let chunkInfo = completion.chunkCount > 1 ? "，\(completion.chunkCount) 段并发" : ""
+            print("\n=== 润色结果（耗时 \(completion.entry.polishLatencyMs ?? 0) ms\(chunkInfo)\(completion.usedRawFallback ? "，润色失败已回退原文" : "")） ===")
             print(completion.textToOutput)
             if let err = completion.entry.errorMessage {
                 print("润色告警：\(err)")

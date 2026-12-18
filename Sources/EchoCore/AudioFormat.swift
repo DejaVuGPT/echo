@@ -19,7 +19,9 @@ public enum AudioFormat {
     public static let bytesPerSample: Int = 2
     public static let bytesPerSecond: Int = sampleRate * channels * bytesPerSample // 32,000 B/s
 
-    /// Computes normalized 0.0...1.0 RMS energy from signed 16-bit little-endian PCM data.
+    /// Computes perceptually scaled 0.0...1.0 dBFS loudness level from signed 16-bit little-endian PCM data.
+    /// Maps typical speech dynamics (-52 dBFS noise floor ... -12 dBFS loud peak) onto 0...1 with a mild
+    /// contrast curve so soft speech is clearly visible while loud peaks remain well differentiated.
     public static func rmsLevel(pcm16Data: Data) -> Float {
         let sampleCount = pcm16Data.count / 2
         guard sampleCount > 0 else { return 0 }
@@ -32,8 +34,13 @@ public enum AudioFormat {
             }
         }
         let rms = sqrt(sumSquares / Double(sampleCount))
-        // Boost quiet speech slightly for visible waveform feedback
-        return Float(min(1.0, rms * 3.5))
+        guard rms > 1e-6 else { return 0 }
+
+        let db = 20.0 * log10(rms)
+        let minDB = -52.0
+        let maxDB = -12.0
+        let normalized = max(0.0, min(1.0, (db - minDB) / (maxDB - minDB)))
+        return Float(pow(normalized, 1.2))
     }
 
     public static func makeWAVHeader(

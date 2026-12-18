@@ -44,6 +44,9 @@ public struct LLMConfig: Codable, Equatable, Sendable {
     public var temperature: Double
     public var timeoutSeconds: Double
     public var minCharsToPolish: Int
+    public var chunkPolishThresholdChars: Int
+    public var chunkTargetChars: Int
+    public var maxConcurrentChunks: Int
 
     public init(
         enabled: Bool = true,
@@ -54,7 +57,10 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         disableThinking: Bool = true,
         temperature: Double = 0.1,
         timeoutSeconds: Double = 120,
-        minCharsToPolish: Int = 4
+        minCharsToPolish: Int = 4,
+        chunkPolishThresholdChars: Int = 500,
+        chunkTargetChars: Int = 450,
+        maxConcurrentChunks: Int = 3
     ) {
         self.enabled = enabled
         self.baseUrl = baseUrl
@@ -65,6 +71,26 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         self.temperature = temperature
         self.timeoutSeconds = timeoutSeconds
         self.minCharsToPolish = minCharsToPolish
+        self.chunkPolishThresholdChars = chunkPolishThresholdChars
+        self.chunkTargetChars = chunkTargetChars
+        self.maxConcurrentChunks = maxConcurrentChunks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = LLMConfig()
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
+        self.baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? defaults.baseUrl
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
+        self.apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv
+        self.disableThinking = try c.decodeIfPresent(Bool.self, forKey: .disableThinking) ?? defaults.disableThinking
+        self.temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? defaults.temperature
+        self.timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
+        self.minCharsToPolish = try c.decodeIfPresent(Int.self, forKey: .minCharsToPolish) ?? defaults.minCharsToPolish
+        self.chunkPolishThresholdChars = try c.decodeIfPresent(Int.self, forKey: .chunkPolishThresholdChars) ?? defaults.chunkPolishThresholdChars
+        self.chunkTargetChars = try c.decodeIfPresent(Int.self, forKey: .chunkTargetChars) ?? defaults.chunkTargetChars
+        self.maxConcurrentChunks = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentChunks) ?? defaults.maxConcurrentChunks
     }
 
     public func resolvedAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
@@ -93,6 +119,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public var keepAudioRecordings: Int
     public var pasteRestoreDelayMs: Int
     public var fallbackToRawOnPolishError: Bool
+    public var interactionSounds: Bool
 
     public init(
         asr: ASRConfig = ASRConfig(),
@@ -102,7 +129,8 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         historyLimit: Int = 20,
         keepAudioRecordings: Int = 5,
         pasteRestoreDelayMs: Int = 150,
-        fallbackToRawOnPolishError: Bool = true
+        fallbackToRawOnPolishError: Bool = true,
+        interactionSounds: Bool = false
     ) {
         self.asr = asr
         self.llm = llm
@@ -112,6 +140,21 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.keepAudioRecordings = keepAudioRecordings
         self.pasteRestoreDelayMs = pasteRestoreDelayMs
         self.fallbackToRawOnPolishError = fallbackToRawOnPolishError
+        self.interactionSounds = interactionSounds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = EchoConfig()
+        self.asr = try c.decodeIfPresent(ASRConfig.self, forKey: .asr) ?? defaults.asr
+        self.llm = try c.decodeIfPresent(LLMConfig.self, forKey: .llm) ?? defaults.llm
+        self.hotkey = try c.decodeIfPresent(HotkeyConfig.self, forKey: .hotkey) ?? defaults.hotkey
+        self.vocabPath = try c.decodeIfPresent(String.self, forKey: .vocabPath) ?? defaults.vocabPath
+        self.historyLimit = try c.decodeIfPresent(Int.self, forKey: .historyLimit) ?? defaults.historyLimit
+        self.keepAudioRecordings = try c.decodeIfPresent(Int.self, forKey: .keepAudioRecordings) ?? defaults.keepAudioRecordings
+        self.pasteRestoreDelayMs = try c.decodeIfPresent(Int.self, forKey: .pasteRestoreDelayMs) ?? defaults.pasteRestoreDelayMs
+        self.fallbackToRawOnPolishError = try c.decodeIfPresent(Bool.self, forKey: .fallbackToRawOnPolishError) ?? defaults.fallbackToRawOnPolishError
+        self.interactionSounds = try c.decodeIfPresent(Bool.self, forKey: .interactionSounds) ?? defaults.interactionSounds
     }
 
     public var resolvedVocabURL: URL {

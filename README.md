@@ -2,7 +2,7 @@
 
 极简 macOS 菜单栏语音转文字工具：
 
-`Option+E` 开始录音 -> `AVAudioEngine` 采集 16kHz PCM -> 阿里云百炼 `qwen3-asr-flash-realtime`（`server_vad` 实时流式，支持连续十几分钟口述与断线重连） -> `Option+E` 结束并立即落盘 ASR 原文 -> Ollama Cloud / DeepSeek 非思考模型润色 -> 备份并恢复剪贴板完成 `Cmd+V` 上屏。
+`Option+E` 即刻开麦并弹出中心对称实时声波浮窗 -> `AVAudioEngine` 采集 16kHz PCM -> 并行建连阿里云百炼 `qwen3-asr-flash-realtime`（`server_vad` 实时流式，支持连续十几分钟口述与断线重连） -> `Option+E` 结束并立即落盘 ASR 原文 -> Ollama Cloud / DeepSeek 非思考模型流式润色（长稿自动分段并发，胶囊实时透出阶段与字数进度；录音及整理期均支持 `Esc` 取消） -> 校验焦点未切换后备份并恢复剪贴板完成 `Cmd+V` 上屏。
 
 ## 配置文件
 

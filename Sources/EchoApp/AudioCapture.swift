@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import EchoCore
 import Foundation
 
@@ -28,6 +29,43 @@ final class AudioCapture {
     private let chunkTargetBytes = 3200 // 100ms @ 16kHz 16-bit mono
     private let lock = NSLock()
     private var isRunning = false
+
+    static func currentInputDeviceName() -> String {
+        var deviceID = AudioDeviceID(0)
+        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &deviceID
+        )
+        guard status == noErr, deviceID != kAudioObjectUnknown else {
+            return "未知麦克风"
+        }
+
+        var name: CFString = "" as CFString
+        var nameSize = UInt32(MemoryLayout<CFString>.size)
+        var nameAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let nameStatus = withUnsafeMutablePointer(to: &name) { ptr in
+            AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, ptr)
+        }
+        if nameStatus == noErr {
+            let resolved = (name as String).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !resolved.isEmpty { return resolved }
+        }
+        return "系统默认麦克风"
+    }
 
     static func ensureMicrophonePermission() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -75,7 +113,7 @@ final class AudioCapture {
         self.converter = audioConverter
         self.chunkBuffer.removeAll(keepingCapacity: true)
 
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
             self.processBuffer(buffer, onChunk: onChunk, onLevel: onLevel)
         }

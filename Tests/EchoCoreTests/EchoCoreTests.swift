@@ -180,6 +180,111 @@ struct EchoTestsMain {
             expect(!FileManager.default.fileExists(atPath: wav1.path), "oldest wav should be pruned")
         }
 
-        print("All EchoCore tests passed (8/8).")
+        runTest("audioDBFSLevelContrast") {
+            func sinePCM(amplitude: Double, count: Int = 1600) -> Data {
+                var pcm = Data(capacity: count * 2)
+                for i in 0..<count {
+                    let s = Int16(sin(Double(i) * 0.15) * amplitude).littleEndian
+                    withUnsafeBytes(of: s) { pcm.append(contentsOf: $0) }
+                }
+                return pcm
+            }
+            let quiet = AudioFormat.rmsLevel(pcm16Data: sinePCM(amplitude: 500))  // ~-39 dBFS
+            let medium = AudioFormat.rmsLevel(pcm16Data: sinePCM(amplitude: 1800)) // ~-28 dBFS
+            let loud = AudioFormat.rmsLevel(pcm16Data: sinePCM(amplitude: 6500))   // ~-17 dBFS
+            expect(quiet > 0.20 && quiet < 0.45, "quiet speech should register clearly: \(quiet)")
+            expect(medium > quiet + 0.15, "medium speech should exceed quiet: \(medium) vs \(quiet)")
+            expect(loud > medium + 0.15 && loud <= 1.0, "loud speech should exceed medium: \(loud) vs \(medium)")
+        }
+
+        runTest("legacyConfigDecodingBackwardsCompatibility") {
+            let legacyJSON = """
+            {
+              "asr": {
+                "provider": "dashscope-realtime",
+                "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
+                "model": "qwen3-asr-flash-realtime",
+                "apiKey": "",
+                "apiKeyEnv": "DASHSCOPE_API_KEY",
+                "vadThreshold": 0.2,
+                "vadSilenceMs": 800
+              },
+              "llm": {
+                "enabled": true,
+                "baseUrl": "https://ollama.com/v1",
+                "model": "deepseek-v4.1-flash",
+                "apiKey": "",
+                "apiKeyEnv": "OLLAMA_API_KEY",
+                "disableThinking": true,
+                "temperature": 0.1,
+                "timeoutSeconds": 120,
+                "minCharsToPolish": 4
+              },
+              "hotkey": { "key": "e", "modifiers": ["option"] },
+              "vocabPath": "~/.config/echo/vocab.txt",
+              "historyLimit": 20,
+              "keepAudioRecordings": 5,
+              "pasteRestoreDelayMs": 150,
+              "fallbackToRawOnPolishError": true
+            }
+            """
+            let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
+            expect(decoded.interactionSounds == false, "interactionSounds should default to false")
+            expect(decoded.llm.chunkPolishThresholdChars == 500, "chunkPolishThresholdChars default mismatch")
+            expect(decoded.llm.chunkTargetChars == 450, "chunkTargetChars default mismatch")
+            expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
+        }
+
+        runTest("transcriptChunkerSplitsLongTextWithContext") {
+            let shortText = "今天测试一下 Echo 的短句整理。"
+            let shortChunks = TranscriptChunker.split(shortText, thresholdChars: 500, targetChars: 450)
+            expect(shortChunks.count == 1, "short text should not split")
+            expect(shortChunks[0].precedingContext == nil, "single chunk should have nil context")
+
+            let sentence = "这是用于验证长口述按句边界切分并并发润色的测试句子，保持口语自然度非常重要。"
+            let longText = Array(repeating: sentence, count: 32).joined()
+            let chunks = TranscriptChunker.split(longText, thresholdChars: 500, targetChars: 450)
+            expect(chunks.count == 3, "expected 3 balanced chunks, got \(chunks.count)")
+            expect(chunks[0].precedingContext == nil, "first chunk should have nil context")
+            expect(!(chunks[1].precedingContext ?? "").isEmpty, "second chunk should carry preceding context")
+            expect(!(chunks[2].precedingContext ?? "").isEmpty, "third chunk should carry preceding context")
+            expect(chunks.map(\.text).joined() == longText, "chunks should preserve full text without loss")
+        }
+
+        runTest("polisherRequestBodyDisableThinkingPerProvider") {
+            let vocab = Vocab()
+
+            let ollamaBody = OpenAICompatiblePolisher.buildRequestBody(
+                config: LLMConfig(baseUrl: "https://ollama.com/v1", model: "deepseek-v4.1-flash", disableThinking: true),
+                vocab: vocab,
+                rawTranscript: "测试",
+                activeApp: nil
+            )
+            expect((ollamaBody["think"] as? Bool) == false, "ollama should set think=false")
+
+            let dashBody = OpenAICompatiblePolisher.buildRequestBody(
+                config: LLMConfig(baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-flash", disableThinking: true),
+                vocab: vocab,
+                rawTranscript: "测试",
+                activeApp: nil
+            )
+            expect((dashBody["enable_thinking"] as? Bool) == false, "dashscope should set enable_thinking=false")
+
+            let deepseekBody = OpenAICompatiblePolisher.buildRequestBody(
+                config: LLMConfig(baseUrl: "https://api.deepseek.com", model: "deepseek-flash", disableThinking: true),
+                vocab: vocab,
+                rawTranscript: "测试",
+                activeApp: "Paseo",
+                precedingContext: "上一句上下文。"
+            )
+            let thinkingDict = deepseekBody["thinking"] as? [String: String]
+            expect(thinkingDict?["type"] == "disabled", "deepseek.com should set thinking.type=disabled")
+
+            let messages = deepseekBody["messages"] as? [[String: String]]
+            let userContent = messages?.last?["content"] ?? ""
+            expect(userContent.contains("<context>\n上一句上下文。\n</context>"), "missing preceding context fence")
+        }
+
+        print("All EchoCore tests passed (12/12).")
     }
 }

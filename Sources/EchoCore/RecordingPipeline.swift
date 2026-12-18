@@ -1,14 +1,21 @@
 import Foundation
 
+public enum PipelineStage: Sendable, Equatable {
+    case finalizingASR(liveChars: Int)
+    case polishing(PolishProgress)
+}
+
 public struct PipelineCompletion: Sendable {
     public let entry: HistoryEntry
     public let textToOutput: String
     public let usedRawFallback: Bool
+    public let chunkCount: Int
 
-    public init(entry: HistoryEntry, textToOutput: String, usedRawFallback: Bool) {
+    public init(entry: HistoryEntry, textToOutput: String, usedRawFallback: Bool, chunkCount: Int = 1) {
         self.entry = entry
         self.textToOutput = textToOutput
         self.usedRawFallback = usedRawFallback
+        self.chunkCount = chunkCount
     }
 }
 
@@ -77,7 +84,10 @@ public actor RecordingPipeline {
         wavWriter = nil
     }
 
-    public func finishAndPolish(skipPolish: Bool = false) async throws -> PipelineCompletion? {
+    public func finishAndPolish(
+        skipPolish: Bool = false,
+        onStage: (@Sendable (PipelineStage) -> Void)? = nil
+    ) async throws -> PipelineCompletion? {
         guard let asr = asrClient else { return nil }
         defer {
             asrClient = nil
@@ -87,6 +97,9 @@ public actor RecordingPipeline {
         let audioPath = wavWriter?.url.path
         let audioDuration = wavWriter?.durationSeconds ?? Date().timeIntervalSince(startedAt ?? Date())
         wavWriter?.close()
+
+        let liveChars = await asr.currentLiveCharCount
+        onStage?(.finalizingASR(liveChars: liveChars))
 
         let asrResult = try await asr.finish()
         let raw = asrResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,24 +130,43 @@ public actor RecordingPipeline {
             entry.polishedText = raw
             entry.status = .completed
             historyStore.upsert(entry)
-            return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: false)
+            return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: false, chunkCount: 1)
         }
+
+        try Task.checkCancellation()
 
         let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: currentVocab)
         do {
-            let polishResult = try await polisher.polish(rawTranscript: raw, activeApp: currentActiveApp)
+            let polishResult = try await polisher.polish(
+                rawTranscript: raw,
+                activeApp: currentActiveApp,
+                onProgress: { progress in
+                    onStage?(.polishing(progress))
+                }
+            )
             entry.polishedText = polishResult.text
             entry.polishLatencyMs = polishResult.latencyMs
             entry.status = .completed
             entry.errorMessage = nil
             historyStore.upsert(entry)
-            return PipelineCompletion(entry: entry, textToOutput: polishResult.text, usedRawFallback: false)
+            return PipelineCompletion(
+                entry: entry,
+                textToOutput: polishResult.text,
+                usedRawFallback: false,
+                chunkCount: polishResult.chunkCount
+            )
+        } catch is CancellationError {
+            // Keep entry cleanly persisted as `rawSaved` in history so user never loses raw speech.
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             entry.status = .polishFailed
             entry.errorMessage = error.localizedDescription
             historyStore.upsert(entry)
             if config.fallbackToRawOnPolishError {
-                return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: true)
+                return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: true, chunkCount: 1)
             }
             throw error
         }
@@ -143,20 +175,30 @@ public actor RecordingPipeline {
     public static func retryPolish(
         entry: HistoryEntry,
         config: EchoConfig,
-        historyStore: HistoryStore
+        historyStore: HistoryStore,
+        onProgress: (@Sendable (PolishProgress) -> Void)? = nil
     ) async throws -> HistoryEntry {
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: vocab)
         var updated = entry
         do {
-            let result = try await polisher.polish(rawTranscript: entry.rawText, activeApp: entry.activeApp)
+            let result = try await polisher.polish(
+                rawTranscript: entry.rawText,
+                activeApp: entry.activeApp,
+                onProgress: onProgress
+            )
             updated.polishedText = result.text
             updated.polishLatencyMs = result.latencyMs
             updated.status = .completed
             updated.errorMessage = nil
             historyStore.upsert(updated)
             return updated
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             updated.status = .polishFailed
             updated.errorMessage = error.localizedDescription
             historyStore.upsert(updated)

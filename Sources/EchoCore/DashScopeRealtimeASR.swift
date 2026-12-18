@@ -218,6 +218,7 @@ public actor DashScopeRealtimeASR {
 
     private var socketTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    private var handshakeFallbackTask: Task<Void, Never>?
     private var accumulator = TranscriptAccumulator()
     private var pendingChunks: [Data] = []
     private var pendingBytes: Int = 0
@@ -229,6 +230,7 @@ public actor DashScopeRealtimeASR {
     private var reconnectCount = 0
     private var lastServerError: String?
     private var finishContinuation: CheckedContinuation<Void, Never>?
+    private var configuredWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         config: ASRConfig,
@@ -274,9 +276,19 @@ public actor DashScopeRealtimeASR {
         }
     }
 
+    public var currentLiveCharCount: Int {
+        accumulator.liveText.count
+    }
+
     public func finish(waitTimeoutSeconds: Double = 6.0) async throws -> ASRResult {
         let stopStart = Date()
         isFinishing = true
+
+        // If user stopped immediately after pressing start while WebSocket is still handshaking,
+        // wait briefly for session.update + pendingChunks flush before closing out.
+        if !isSocketConfigured, isActive, socketTask != nil {
+            await waitForSocketConfigured(timeoutSeconds: 1.8)
+        }
 
         if isSocketConfigured, let socket = socketTask {
             // Send 320ms trailing silence so server_vad cleanly closes the final word
@@ -313,6 +325,7 @@ public actor DashScopeRealtimeASR {
     public func cancel() {
         isActive = false
         isFinishing = true
+        completeConfiguredWaiters()
         completeFinishWaiter()
         teardownSocket()
     }
@@ -334,11 +347,19 @@ public actor DashScopeRealtimeASR {
 
         startReceiveLoop(for: task)
 
-        // Wait briefly for session.created, then send session.update regardless so handshake never stalls
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        if !isSocketConfigured, socketTask === task {
-            await sendSessionUpdate(on: task)
+        // Return immediately so microphone capture & UI start with zero lag; any initial PCM chunks
+        // buffer in `pendingChunks` and flush automatically once `session.update` succeeds.
+        handshakeFallbackTask?.cancel()
+        handshakeFallbackTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.sendSessionUpdateIfNeeded(for: task)
         }
+    }
+
+    private func sendSessionUpdateIfNeeded(for task: URLSessionWebSocketTask) async {
+        guard isActive, !isSocketConfigured, socketTask === task else { return }
+        await sendSessionUpdate(on: task)
     }
 
     private func sendSessionUpdate(on task: URLSessionWebSocketTask) async {
@@ -352,6 +373,7 @@ public actor DashScopeRealtimeASR {
             isSocketConfigured = true
             onLog?("-> session.update (vad=\(config.vadSilenceMs)ms, corpusChars=\(corpusText.count))")
             await flushPendingChunks(on: task)
+            completeConfiguredWaiters()
         } catch {
             onLog?("session.update send failed: \(error.localizedDescription)")
         }
@@ -448,6 +470,7 @@ public actor DashScopeRealtimeASR {
     private func handleDisconnect(from task: URLSessionWebSocketTask, reason: String) async {
         guard socketTask === task else { return }
         if isFinishing || !isActive {
+            completeConfiguredWaiters()
             completeFinishWaiter()
             return
         }
@@ -470,6 +493,25 @@ public actor DashScopeRealtimeASR {
         try? await openSocket(apiKey: key)
     }
 
+    private func waitForSocketConfigured(timeoutSeconds: Double) async {
+        guard !isSocketConfigured else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            self.configuredWaiters.append(continuation)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                await self?.completeConfiguredWaiters()
+            }
+        }
+    }
+
+    private func completeConfiguredWaiters() {
+        let waiters = configuredWaiters
+        configuredWaiters.removeAll()
+        for cont in waiters {
+            cont.resume()
+        }
+    }
+
     private func waitForSessionFinished(timeoutSeconds: Double) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             self.finishContinuation = continuation
@@ -488,6 +530,8 @@ public actor DashScopeRealtimeASR {
     }
 
     private func teardownSocket() {
+        handshakeFallbackTask?.cancel()
+        handshakeFallbackTask = nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         socketTask?.cancel(with: .normalClosure, reason: nil)
@@ -495,5 +539,6 @@ public actor DashScopeRealtimeASR {
         isSocketConfigured = false
         pendingChunks.removeAll()
         pendingBytes = 0
+        completeConfiguredWaiters()
     }
 }

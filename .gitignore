@@ -9,6 +9,9 @@ dist/
 config.json
 *.wav
 *.pcm
+*.ogg
+*.jsonl
+*.db
 
 __pycache__/
 *.pyc

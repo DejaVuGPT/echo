@@ -3,11 +3,18 @@ import EchoCore
 import Foundation
 
 /// Global hotkey manager backed by Carbon `RegisterEventHotKey`.
-/// Cleanly intercepts Option+E before macOS dead-key handling without requiring Input Monitoring permission.
+/// Cleanly intercepts Option+E (toggle) and temporary Escape (cancel during recording/polishing)
+/// without requiring Input Monitoring permission.
 final class HotkeyManager {
-    private var hotKeyRef: EventHotKeyRef?
+    private static let toggleHotKeyID: UInt32 = 1
+    private static let cancelEscapeHotKeyID: UInt32 = 2
+    private static let signature = OSType(0x4543484F) // 'ECHO'
+
+    private var toggleHotKeyRef: EventHotKeyRef?
+    private var cancelHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private let onTrigger: () -> Void
+    private var onCancelEscape: (() -> Void)?
 
     init(onTrigger: @escaping () -> Void) {
         self.onTrigger = onTrigger
@@ -15,13 +22,72 @@ final class HotkeyManager {
 
     @discardableResult
     func register(config: HotkeyConfig) -> Bool {
-        unregister()
+        unregisterToggle()
+        guard ensureEventHandler() else { return false }
 
         guard let keyCode = Self.keyCode(for: config.key) else {
             return false
         }
         let modifiers = Self.carbonModifiers(for: config.modifiers)
 
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
+        let regStatus = RegisterEventHotKey(
+            keyCode,
+            modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &toggleHotKeyRef
+        )
+        return regStatus == noErr
+    }
+
+    /// Temporarily binds `Esc` to cancel an active recording or polishing session.
+    /// Always call `unregisterCancelEscape()` when returning to idle so normal apps keep `Esc`.
+    @discardableResult
+    func registerCancelEscape(onCancel: @escaping () -> Void) -> Bool {
+        unregisterCancelEscape()
+        self.onCancelEscape = onCancel
+        guard ensureEventHandler() else { return false }
+
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: Self.cancelEscapeHotKeyID)
+        let regStatus = RegisterEventHotKey(
+            UInt32(kVK_Escape),
+            0,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &cancelHotKeyRef
+        )
+        return regStatus == noErr
+    }
+
+    func unregisterCancelEscape() {
+        onCancelEscape = nil
+        if let ref = cancelHotKeyRef {
+            UnregisterEventHotKey(ref)
+            cancelHotKeyRef = nil
+        }
+    }
+
+    func unregister() {
+        unregisterToggle()
+        unregisterCancelEscape()
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+    }
+
+    private func unregisterToggle() {
+        if let ref = toggleHotKeyRef {
+            UnregisterEventHotKey(ref)
+            toggleHotKeyRef = nil
+        }
+    }
+
+    private func ensureEventHandler() -> Bool {
+        if eventHandlerRef != nil { return true }
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -42,10 +108,15 @@ final class HotkeyManager {
                     nil,
                     &hotKeyID
                 )
-                if err == noErr && hotKeyID.id == 1 {
-                    let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                guard err == noErr else { return noErr }
+                let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                if hotKeyID.id == HotkeyManager.toggleHotKeyID {
                     DispatchQueue.main.async {
                         manager.onTrigger()
+                    }
+                } else if hotKeyID.id == HotkeyManager.cancelEscapeHotKeyID {
+                    DispatchQueue.main.async {
+                        manager.onCancelEscape?()
                     }
                 }
                 return noErr
@@ -55,29 +126,7 @@ final class HotkeyManager {
             selfPtr,
             &eventHandlerRef
         )
-        guard status == noErr else { return false }
-
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4543484F), id: 1) // 'ECHO'
-        let regStatus = RegisterEventHotKey(
-            keyCode,
-            modifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-        return regStatus == noErr
-    }
-
-    func unregister() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
-        }
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
-        }
+        return status == noErr
     }
 
     deinit {

@@ -20,6 +20,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var config: EchoConfig = EchoConfig()
     private var historyStore: HistoryStore = HistoryStore()
     private var pipeline: RecordingPipeline?
+    private var polishingTask: Task<Void, Never>?
     private var state: AppState = .idle
     private var elapsedTimer: Timer?
     private var lastErrorText: String?
@@ -32,7 +33,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupHotkey()
 
         overlay.model.onCancel = { [weak self] in
-            self?.cancelRecording()
+            self?.cancelActiveSession()
         }
 
         if !ClipboardPaster.isAccessibilityTrusted(prompt: false) {
@@ -41,6 +42,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        polishingTask?.cancel()
         hotkeyManager?.unregister()
         audioCapture.stop()
     }
@@ -168,6 +170,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.pipeline = pipe
 
             do {
+                // Non-blocking start: prepares WAV writer + kicks off WebSocket handshake in background,
+                // allowing immediate mic capture & capsule display with zero clipped opening syllables.
                 try await pipe.start(activeApp: frontApp)
                 try self.audioCapture.start(
                     onChunk: { chunk in
@@ -183,12 +187,17 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let now = Date()
                 self.state = .recording(startedAt: now)
                 self.overlay.showRecording()
+                SoundFeedback.play(.start, enabled: self.config.interactionSounds)
+                self.hotkeyManager?.registerCancelEscape { [weak self] in
+                    self?.cancelActiveSession()
+                }
                 self.updateStatusBarAppearance()
                 self.startElapsedTimer(since: now)
             } catch {
                 await pipe.cancel()
                 self.pipeline = nil
                 self.state = .idle
+                self.hotkeyManager?.unregisterCancelEscape()
                 self.lastErrorText = error.localizedDescription
                 self.updateStatusBarAppearance()
                 self.overlay.showToast("启动录音失败：\(error.localizedDescription)", isError: true, duration: 3.5)
@@ -200,29 +209,52 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopElapsedTimer()
         guard let pipe = pipeline else {
             state = .idle
+            hotkeyManager?.unregisterCancelEscape()
             overlay.hide()
             updateStatusBarAppearance()
             return
         }
 
+        let targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+
         audioCapture.stop { finalChunk in
             Task { await pipe.appendAudio(finalChunk) }
         }
 
+        SoundFeedback.play(.stop, enabled: config.interactionSounds)
         state = .polishing
-        overlay.showPolishing()
+        overlay.showPolishing(initialStage: .finalizingASR(liveChars: overlay.model.livePreview.count))
         updateStatusBarAppearance()
 
-        Task { @MainActor in
+        polishingTask?.cancel()
+        polishingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             defer {
                 self.pipeline = nil
-                self.state = .idle
+                self.polishingTask = nil
+                if case .polishing = self.state {
+                    self.state = .idle
+                }
+                self.hotkeyManager?.unregisterCancelEscape()
                 self.updateStatusBarAppearance()
             }
 
             do {
-                guard let completion = try await pipe.finishAndPolish() else {
+                guard let completion = try await pipe.finishAndPolish(onStage: { [weak self] stage in
+                    Task { @MainActor in
+                        self?.overlay.updatePolishingStage(stage)
+                    }
+                }) else {
                     self.overlay.showToast("未检测到语音内容", isError: false, duration: 1.5)
+                    return
+                }
+
+                try Task.checkCancellation()
+
+                let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                if let targetPID, let currentPID, currentPID != targetPID {
+                    ClipboardPaster.copyToClipboard(completion.textToOutput)
+                    self.overlay.showToast("已切换窗口，整理稿已复制（Cmd+V 粘贴）", isError: false, duration: 2.8)
                     return
                 }
 
@@ -242,23 +274,41 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .copiedOnlyNeedsAccessibility:
                     self.overlay.showToast("已复制到剪贴板（请授予辅助功能以自动粘贴）", isError: true, duration: 3.2)
                 }
+            } catch is CancellationError {
+                // Handled by cancelActiveSession()
             } catch {
+                if Task.isCancelled { return }
                 self.lastErrorText = error.localizedDescription
                 self.overlay.showToast("转写失败：\(error.localizedDescription)", isError: true, duration: 3.5)
             }
         }
     }
 
-    @objc private func cancelRecording() {
-        stopElapsedTimer()
-        audioCapture.stop()
-        let pipe = pipeline
-        pipeline = nil
-        state = .idle
-        overlay.hide()
-        updateStatusBarAppearance()
-        if let pipe {
-            Task { await pipe.cancel() }
+    @objc private func cancelActiveSession() {
+        switch state {
+        case .idle:
+            hotkeyManager?.unregisterCancelEscape()
+        case .recording:
+            stopElapsedTimer()
+            audioCapture.stop()
+            let pipe = pipeline
+            pipeline = nil
+            state = .idle
+            hotkeyManager?.unregisterCancelEscape()
+            SoundFeedback.play(.cancel, enabled: config.interactionSounds)
+            overlay.hide()
+            updateStatusBarAppearance()
+            if let pipe {
+                Task { await pipe.cancel() }
+            }
+        case .polishing:
+            polishingTask?.cancel()
+            polishingTask = nil
+            state = .idle
+            hotkeyManager?.unregisterCancelEscape()
+            SoundFeedback.play(.cancel, enabled: config.interactionSounds)
+            overlay.showToast("已取消整理（ASR 原文已保存在历史记录）", isError: false, duration: 2.0)
+            updateStatusBarAppearance()
         }
     }
 
@@ -297,6 +347,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         header.isEnabled = false
         menu.addItem(header)
 
+        let micItem = NSMenuItem(title: "麦克风：\(AudioCapture.currentInputDeviceName())", action: nil, keyEquivalent: "")
+        micItem.isEnabled = false
+        menu.addItem(micItem)
+
         if let err = lastErrorText {
             let errItem = NSMenuItem(title: "最近提示：\(String(err.prefix(48)))", action: nil, keyEquivalent: "")
             errItem.isEnabled = false
@@ -315,13 +369,17 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopItem.target = self
             menu.addItem(stopItem)
 
-            let cancelItem = NSMenuItem(title: "取消本次录音", action: #selector(cancelRecording), keyEquivalent: "")
+            let cancelItem = NSMenuItem(title: "取消本次录音 (Esc)", action: #selector(cancelActiveSession), keyEquivalent: "")
             cancelItem.target = self
             menu.addItem(cancelItem)
         case .polishing:
             let busyItem = NSMenuItem(title: "正在整理中…", action: nil, keyEquivalent: "")
             busyItem.isEnabled = false
             menu.addItem(busyItem)
+
+            let cancelPolish = NSMenuItem(title: "取消整理，保留原文 (Esc)", action: #selector(cancelActiveSession), keyEquivalent: "")
+            cancelPolish.target = self
+            menu.addItem(cancelPolish)
         }
 
         if !ClipboardPaster.isAccessibilityTrusted(prompt: false) {
@@ -424,17 +482,48 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func retryPolishEntry(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? HistoryEntry else { return }
         reloadConfig()
-        overlay.showPolishing()
-        Task { @MainActor in
+        state = .polishing
+        overlay.showPolishing(initialStage: .polishing(PolishProgress(
+            generatedChars: 0,
+            totalSourceChars: entry.rawText.count,
+            previewText: "",
+            chunkCount: 1,
+            completedChunks: 0
+        )))
+        hotkeyManager?.registerCancelEscape { [weak self] in
+            self?.cancelActiveSession()
+        }
+        updateStatusBarAppearance()
+
+        polishingTask?.cancel()
+        polishingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.polishingTask = nil
+                if case .polishing = self.state {
+                    self.state = .idle
+                }
+                self.hotkeyManager?.unregisterCancelEscape()
+                self.updateStatusBarAppearance()
+            }
             do {
                 let updated = try await RecordingPipeline.retryPolish(
                     entry: entry,
                     config: self.config,
-                    historyStore: self.historyStore
+                    historyStore: self.historyStore,
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor in
+                            self?.overlay.updatePolishingStage(.polishing(progress))
+                        }
+                    }
                 )
+                try Task.checkCancellation()
                 ClipboardPaster.copyToClipboard(updated.preferredText)
                 self.overlay.showToast("重新润色完成并已复制", duration: 2.0)
+            } catch is CancellationError {
+                // Handled by cancelActiveSession()
             } catch {
+                if Task.isCancelled { return }
                 self.lastErrorText = error.localizedDescription
                 self.overlay.showToast("重新润色失败：\(error.localizedDescription)", isError: true, duration: 3.0)
             }
