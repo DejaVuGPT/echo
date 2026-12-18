@@ -110,6 +110,7 @@ def main() -> int:
     parser.add_argument("--manifest", default=None, help="Optional samples.json path")
     parser.add_argument("--output", default=str(REPO_ROOT / "build" / "benchmark-report.md"))
     parser.add_argument("--realtime", action="store_true", help="Stream at 1x realtime instead of 4x --fast")
+    parser.add_argument("--only", default="", help="Comma-separated 1-based sample indices, e.g. 7,8,13,16,17,19,20")
     parser.add_argument("--limit", type=int, default=0, help="Optional max number of samples")
     args = parser.parse_args()
 
@@ -127,6 +128,9 @@ def main() -> int:
         subprocess.run(["swift", "build", "--product", "echo-cli"], cwd=REPO_ROOT, check=True)
 
     items = load_samples(samples_dir, manifest if manifest.exists() else None)
+    if args.only.strip():
+        wanted = {int(x.strip()) for x in args.only.split(",") if x.strip().isdigit()}
+        items = [it for it in items if it["index"] in wanted]
     if args.limit > 0:
         items = items[: args.limit]
     if not items:
