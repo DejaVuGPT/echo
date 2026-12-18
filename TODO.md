@@ -22,19 +22,19 @@
 
 ## 模块二：个人词库挖掘与整理
 
-- [ ] 扫描本地历史语音整理语料（约 6,517 条），按频次提取中英专词、项目名、工具名、人名与高频术语，过滤英文停用词。
-- [ ] 与本机 `~/.config/echo/vocab.txt`（当前 209 个目标词，已占 `corpus.text` 2,051 / 4,000 字符）求差集。
-- [ ] 输出 50～80 个高价值候补词清单并按高频优先级排序，确认后合并至本机 `~/.config/echo/vocab.txt`，确保 `asrCorpusText` 保持在 3,200 字符安全水位内。
+- [x] 扫描本地历史语音整理语料（约 6,517 条），按频次提取中英专词、项目名、工具名、人名与高频术语，过滤英文停用词。
+- [x] 与本机 `~/.config/echo/vocab.txt`（原 209 个目标词，已占 `corpus.text` 2,051 / 4,000 字符）求差集。
+- [x] 输出 66 个高价值候补词与 12 条真实高频误听映射（同步将 `WandaBot` 修正为 `Wanda Bot`），确认后合并至本机 `~/.config/echo/vocab.txt`，最终 `asrCorpusText` 控制在 2,620 字符左右。
 
 ## 模块三：分层回归评测与 Prompt 精调
 
-- [ ] 从本地历史录音按场景分层抽取约 40 条固定评测集（存放于仓库外临时目录）：
+- [x] 从本地历史录音按场景分层抽取约 40 条固定评测集（存放于仓库外临时目录 `/tmp/echo-eval-40`，总时长 34.9 分钟）：
   - 极短指令（5 秒内，8 条）：验证不过度改写、不误把口述指令当成给润色模型的提问。
   - 中英混说与技术术语（5～30 秒，10 条）：验证词表注入效果与大小写、空格规范。
   - 卡顿口癖与中途改口（15～60 秒，6 条）：验证自我纠正与半截话清理。
   - 列举要点与多段落口述（30 秒～2 分钟，6 条）：验证自然分段与列表触发阈值。
   - 路径、后缀与命令片段（5 条）：验证不误改文件名与命令。
-  - 长口述压测（3～9 分钟，5 条）：验证超 500 字并发分段润色（`TranscriptChunker`）的跨段衔接与语气一致性。
-- [ ] 使用 `scripts/benchmark-samples.py` 跑第一轮基线回放（`echo-cli replay`），生成对比报告。
-- [ ] 沉淀高频 ASR 误听到 `~/.config/echo/vocab.txt` 的 `错词 -> 正确词` 映射，并针对性微调 `Sources/EchoCore/Polisher.swift` 的 `PromptBuilder`（及按需调整 `TranscriptChunker`）。
-- [ ] 复跑同一批 40 条样本验证回归提升，同步更新 `docs/design.md`，通过 `swift run echo-tests` 与 `./scripts/build-app.sh`。
+  - 长口述压测（3～9 分钟，5 条）：验证长稿分段并发润色（`TranscriptChunker`）的跨段衔接与语气一致性。
+- [x] 在隔离 `ECHO_CONFIG_DIR` 下跑第一轮 40 条全链路基线回放（`echo-cli replay`，40/40 成功），生成对比报告。
+- [x] 沉淀实测发现的 ASR 高频误听与专词到本机 `~/.config/echo/vocab.txt`（新增 `YAML`/`SEO`/`ADE`/`rg` 及 8 条误听映射），并将分段阈值调至 1200 字 / 850 字、补强 `TranscriptChunker` 续句保护与 `PromptBuilder` 规则。
+- [x] 复跑同一批 40 条样本验证回归提升，同步更新 `docs/design.md`，通过 `swift run echo-tests` 与 `./scripts/build-app.sh`。

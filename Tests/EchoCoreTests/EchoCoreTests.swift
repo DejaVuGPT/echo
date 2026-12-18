@@ -231,25 +231,32 @@ struct EchoTestsMain {
             let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
             expect(decoded.interactionSounds == false, "interactionSounds should default to false")
             expect(decoded.muteBackgroundAudio == true, "muteBackgroundAudio should default to true")
-            expect(decoded.llm.chunkPolishThresholdChars == 500, "chunkPolishThresholdChars default mismatch")
-            expect(decoded.llm.chunkTargetChars == 450, "chunkTargetChars default mismatch")
+            expect(decoded.llm.chunkPolishThresholdChars == 1200, "chunkPolishThresholdChars default mismatch")
+            expect(decoded.llm.chunkTargetChars == 850, "chunkTargetChars default mismatch")
             expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
         }
 
         runTest("transcriptChunkerSplitsLongTextWithContext") {
             let shortText = "今天测试一下 Echo 的短句整理。"
-            let shortChunks = TranscriptChunker.split(shortText, thresholdChars: 500, targetChars: 450)
+            let shortChunks = TranscriptChunker.split(shortText, thresholdChars: 1200, targetChars: 850)
             expect(shortChunks.count == 1, "short text should not split")
             expect(shortChunks[0].precedingContext == nil, "single chunk should have nil context")
 
             let sentence = "这是用于验证长口述按句边界切分并并发润色的测试句子，保持口语自然度非常重要。"
-            let longText = Array(repeating: sentence, count: 32).joined()
-            let chunks = TranscriptChunker.split(longText, thresholdChars: 500, targetChars: 450)
+            let longText = Array(repeating: sentence, count: 60).joined()
+            let chunks = TranscriptChunker.split(longText, thresholdChars: 1200, targetChars: 850)
             expect(chunks.count == 3, "expected 3 balanced chunks, got \(chunks.count)")
             expect(chunks[0].precedingContext == nil, "first chunk should have nil context")
             expect(!(chunks[1].precedingContext ?? "").isEmpty, "second chunk should carry preceding context")
             expect(!(chunks[2].precedingContext ?? "").isEmpty, "third chunk should carry preceding context")
             expect(chunks.map(\.text).joined() == longText, "chunks should preserve full text without loss")
+
+            // Verify continuation-aware seam avoidance
+            let seamBase = String(repeating: "前面是一段正常的背景说明文字用于铺垫语境。", count: 14)
+            let seamInput = seamBase + "截至目前只有 DeepSeek。开始尝试在华为昇腾芯片上训练。" + String(repeating: "后面继续展开完整的技术分析内容与结论。", count: 14)
+            let seamChunks = TranscriptChunker.split(seamInput, thresholdChars: 400, targetChars: 300)
+            expect(seamChunks.count >= 2, "expected continuation test to split")
+            expect(!seamChunks[1].text.hasPrefix("开始尝试"), "should not split right before continuation starter '开始'")
         }
 
         runTest("polisherRequestBodyDisableThinkingPerProvider") {
