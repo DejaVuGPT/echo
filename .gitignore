@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+build/
+dist/
+.DS_Store
+.env
+.env.*
+!.env.example
+config.json
+*.wav
+*.pcm

@@ -1,0 +1,47 @@
+# Echo
+
+极简 macOS 菜单栏语音转文字工具：
+
+`Option+E` 开始录音 -> `AVAudioEngine` 采集 16kHz PCM -> 阿里云百炼 `qwen3-asr-flash-realtime`（`server_vad` 实时流式，支持连续十几分钟口述与断线重连） -> `Option+E` 结束并立即落盘 ASR 原文 -> Ollama Cloud / DeepSeek 非思考模型润色 -> 备份并恢复剪贴板完成 `Cmd+V` 上屏。
+
+## 配置文件
+
+默认目录 `~/.config/echo/`：
+
+- `~/.config/echo/config.json`（权限 `0600`）：ASR 与 LLM 端点、API Key、热键及留底策略
+- `~/.config/echo/vocab.txt`：个人词表，支持纯词条与 `错词 -> 正确词` 映射，自动双向注入 ASR 与润色 Prompt
+- `~/.config/echo/history/entries.jsonl`：最近 20 条转写记录（含 ASR 原文与整理稿）
+- `~/.config/echo/recordings/`：最近 5 条临时录音 WAV 留底，防止网络异常丢稿
+
+## 开发、测试与打包（无需 Xcode 工程）
+
+```bash
+# 单元测试（无需 Xcode）
+swift run echo-tests
+
+# 检查本地配置
+swift run echo-cli doctor
+
+# 单测润色效果与延迟
+swift run echo-cli polish "呃那个我今天试一下 Echo 和 WandaBot 的联调"
+
+# 回放 16kHz 单声道 WAV/PCM 音频全链路实测
+swift run echo-cli replay --verbose /path/to/sample.wav
+
+# 编译打包 build/Echo.app
+./scripts/build-app.sh
+```
+
+## 固定权限（本地自签名证书）
+
+为避免每次重新打包后 macOS 要求重新勾选「麦克风」与「辅助功能」权限，可在钥匙串访问中创建一张本地自签名代码签名证书（例如命名为 `Echo Dev`），打包时传入环境变量：
+
+```bash
+ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/build-app.sh
+```
+
+## 同步到 MacBook
+
+```bash
+./scripts/deploy-macbook.sh <user@macbook-host>
+```

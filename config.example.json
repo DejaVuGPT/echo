@@ -1,0 +1,31 @@
+{
+  "asr": {
+    "provider": "dashscope-realtime",
+    "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
+    "model": "qwen3-asr-flash-realtime",
+    "apiKey": "",
+    "apiKeyEnv": "DASHSCOPE_API_KEY",
+    "vadThreshold": 0.2,
+    "vadSilenceMs": 800
+  },
+  "llm": {
+    "enabled": true,
+    "baseUrl": "https://ollama.com/v1",
+    "model": "deepseek-v4.1-flash",
+    "apiKey": "",
+    "apiKeyEnv": "OLLAMA_API_KEY",
+    "disableThinking": true,
+    "temperature": 0.1,
+    "timeoutSeconds": 120,
+    "minCharsToPolish": 4
+  },
+  "hotkey": {
+    "key": "e",
+    "modifiers": ["option"]
+  },
+  "vocabPath": "~/.config/echo/vocab.txt",
+  "historyLimit": 20,
+  "keepAudioRecordings": 5,
+  "pasteRestoreDelayMs": 150,
+  "fallbackToRawOnPolishError": true
+}
