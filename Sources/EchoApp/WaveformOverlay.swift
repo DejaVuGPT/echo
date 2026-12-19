@@ -1,113 +1,65 @@
 import AppKit
 import EchoCore
+import QuartzCore
 import SwiftUI
+
+@MainActor
+final class WaveformRenderState: ObservableObject {
+    @Published var snapshot: WaveformSnapshot = .idle
+}
 
 @MainActor
 final class OverlayModel: ObservableObject {
     typealias Mode = OverlayMode
 
-    static let barCount = 15
-    private static let centerWeights: [CGFloat] = [
-        0.26, 0.36, 0.48, 0.62, 0.76, 0.88, 0.96, 1.00,
-        0.96, 0.88, 0.76, 0.62, 0.48, 0.36, 0.26
-    ]
-
     @Published var mode: Mode = .hidden
     @Published var elapsedText: String = "00:00"
-    @Published var bars: [CGFloat] = Array(repeating: 0.0, count: OverlayModel.barCount)
-    @Published var isReceivingVoice: Bool = false
-    @Published var noAudioWarning: Bool = false
+    @Published private(set) var noAudioWarning = false
     @Published var audioWarning: String?
     @Published var livePreview: String = ""
     @Published var polishingStage: PipelineStage? = nil
 
     var onCancel: (() -> Void)?
 
-    // Soft adaptive display-only metering state (never alters PCM sent to ASR)
-    private var recentLevels: [CGFloat] = Array(repeating: 0, count: 8)
-    private var smoothedLevel: CGFloat = 0
-    private var noiseFloor: CGFloat = 0.04
-    private var sessionPeak: CGFloat = 0.48
-    private var phaseStep: Int = 0
-    private var recordingStartedAt: Date?
-    private var hadSpeech: Bool = false
-
     func resetForRecording() {
-        recentLevels = Array(repeating: 0, count: 8)
-        smoothedLevel = 0
-        noiseFloor = 0.04
-        sessionPeak = 0.48
-        phaseStep = 0
-        recordingStartedAt = Date()
-        hadSpeech = false
-        bars = Array(repeating: 0.0, count: Self.barCount)
-        isReceivingVoice = false
-        noAudioWarning = false
+        setNoAudioWarning(false)
         livePreview = ""
         elapsedText = "00:00"
         polishingStage = nil
     }
 
-    func pushLevel(_ raw: Float) {
-        let level = CGFloat(max(0.0, min(1.0, raw)))
+    func setNoAudioWarning(_ warning: Bool) {
+        if noAudioWarning != warning { noAudioWarning = warning }
+    }
+}
 
-        // Track ambient noise floor gently downward or very slowly upward during quiet moments
-        if level < noiseFloor {
-            noiseFloor = noiseFloor * 0.85 + level * 0.15
-        } else if level < noiseFloor + 0.08 {
-            noiseFloor = noiseFloor * 0.992 + level * 0.008
-        }
+private struct WaveformCanvasView: View {
+    @ObservedObject var renderState: WaveformRenderState
 
-        let aboveFloor = max(0, level - noiseFloor * 0.85)
+    var body: some View {
+        let snapshot = renderState.snapshot
+        Canvas { context, size in
+            let midY = size.height / 2
+            let halo = CGRect(x: 0, y: midY - 7, width: 14, height: 14)
+            let core = halo.insetBy(dx: 3, dy: 3)
+            context.fill(Path(ellipseIn: halo), with: .color(.red.opacity(0.34 * snapshot.voiceGlow)))
+            context.fill(Path(ellipseIn: core), with: .color(.red.opacity(0.62 + 0.38 * snapshot.voiceGlow)))
 
-        // Adaptive peak envelope so both quiet and close mics get vivid dynamic range
-        if aboveFloor > sessionPeak {
-            sessionPeak = sessionPeak * 0.45 + aboveFloor * 0.55
-        } else {
-            sessionPeak = max(0.42, sessionPeak * 0.996)
-        }
-
-        let normalized = min(1.0, aboveFloor / max(0.35, sessionPeak))
-
-        // Fast attack for snappy speech onset, smooth release for natural falloff
-        let alpha: CGFloat = normalized > smoothedLevel ? 0.58 : 0.24
-        smoothedLevel = smoothedLevel * (1 - alpha) + normalized * alpha
-
-        recentLevels.removeFirst()
-        recentLevels.append(smoothedLevel)
-        phaseStep &+= 1
-
-        let speakingNow = smoothedLevel > 0.10
-        isReceivingVoice = speakingNow
-        if speakingNow {
-            hadSpeech = true
-            if noAudioWarning {
-                noAudioWarning = false
-            }
-        } else if !hadSpeech, let started = recordingStartedAt, Date().timeIntervalSince(started) >= 4.5 {
-            if !noAudioWarning {
-                noAudioWarning = true
+            for (index, value) in snapshot.bars.enumerated() {
+                let height = 3.2 + CGFloat(value) * 24.8
+                let x = 14 + 10 + CGFloat(index) * (2.8 + 2.5)
+                let rect = CGRect(x: x, y: midY - height / 2, width: 2.8, height: height)
+                let opacity = value > 0.01 ? 0.48 + 0.52 * value : 0.36
+                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.white.opacity(opacity)))
             }
         }
-
-        // Build center-symmetric live reactive bars with organic multi-band ripple
-        let mid = Self.barCount / 2
-        var nextBars = Array(repeating: CGFloat(0), count: Self.barCount)
-        for i in 0..<Self.barCount {
-            let dist = abs(i - mid)
-            // Sample slightly delayed energy toward outer bars for a lively outward ripple
-            let historyIdx = max(0, recentLevels.count - 1 - min(dist / 2, recentLevels.count - 1))
-            let bandEnergy = recentLevels[historyIdx]
-            let ripple = 0.86 + 0.14 * CGFloat(sin(Double(phaseStep) * 0.45 + Double(i) * 0.85))
-            let heightNorm = min(1.0, bandEnergy * Self.centerWeights[i] * ripple)
-            nextBars[i] = heightNorm < 0.03 ? 0 : heightNorm
-        }
-        bars = nextBars
+        .frame(width: 14 + 10 + 77, height: 28)
     }
 }
 
 struct WaveformPillView: View {
     @ObservedObject var model: OverlayModel
+    let renderState: WaveformRenderState
 
     var body: some View {
         ZStack {
@@ -127,29 +79,7 @@ struct WaveformPillView: View {
 
     private var recordingPill: some View {
         HStack(spacing: 10) {
-            ZStack {
-                if model.isReceivingVoice {
-                    Circle()
-                        .fill(Color.red.opacity(0.32))
-                        .frame(width: 14, height: 14)
-                }
-                Circle()
-                    .fill(model.isReceivingVoice ? Color.red : Color.red.opacity(0.65))
-                    .frame(width: 8, height: 8)
-            }
-            .frame(width: 14, height: 14)
-            .animation(.easeOut(duration: 0.12), value: model.isReceivingVoice)
-
-            HStack(spacing: 2.5) {
-                ForEach(0..<model.bars.count, id: \.self) { idx in
-                    let val = model.bars[idx]
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Color.white.opacity(val > 0.05 ? (0.65 + 0.35 * Double(val)) : 0.36))
-                        .frame(width: 2.8, height: max(3.2, 3.2 + val * 24.8))
-                }
-            }
-            .frame(height: 28)
-            .animation(.easeOut(duration: 0.075), value: model.bars)
+            WaveformCanvasView(renderState: renderState)
 
             Text(model.elapsedText)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
@@ -261,21 +191,51 @@ struct WaveformPillView: View {
 /// Non-activating floating capsule panel at bottom-center of screen; never steals focus from active apps.
 @MainActor
 final class WaveformOverlayController {
+    @MainActor
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: WaveformOverlayController?
+
+        @objc func tick(_ sender: AnyObject) {
+            // A late callback from an invalidated driver must not consume the next recording.
+            guard let owner, owner.displayLink === sender || owner.frameTimer === sender else { return }
+            owner.stepFrame(nowNs: AudioLevelBridge.nowUptimeNs())
+        }
+    }
+
     let model = OverlayModel()
+    private let renderState = WaveformRenderState()
+    private var meter = WaveformMeter()
+    private var activeBridge: AudioLevelBridge?
+    private var startedAtUptimeNs: UInt64?
+    private var lastTickUptimeNs: UInt64?
+    private var displayLink: CADisplayLink?
+    private var frameTimer: Timer?
     private var panel: NSPanel?
     private var hideWorkItem: DispatchWorkItem?
 
     private static let panelWidth: CGFloat = 680
     private static let panelHeight: CGFloat = 78
 
-    func showRecording() {
+    deinit {
+        displayLink?.invalidate()
+        displayLink = nil
+        frameTimer?.invalidate()
+        frameTimer = nil
+    }
+
+    func showRecording(bridge: AudioLevelBridge, startedAtUptimeNs: UInt64) {
+        stopFrameDriver()
         hideWorkItem?.cancel()
         model.resetForRecording()
+        activeBridge = bridge
+        self.startedAtUptimeNs = startedAtUptimeNs
         model.mode = .recording
         presentPanel()
+        startFrameDriver()
     }
 
     func showPolishing(initialStage: PipelineStage? = nil) {
+        stopFrameDriver()
         hideWorkItem?.cancel()
         model.polishingStage = initialStage
         model.mode = .polishing
@@ -289,6 +249,7 @@ final class WaveformOverlayController {
 
     func showToast(_ message: String, isError: Bool = false, duration: Double = 2.2, source: ToastSource = .session) {
         guard model.mode.allowsToast(from: source) else { return }
+        stopFrameDriver()
         hideWorkItem?.cancel()
         model.mode = .toast(message: message, isError: isError)
         presentPanel()
@@ -301,9 +262,61 @@ final class WaveformOverlayController {
     }
 
     func hide() {
+        stopFrameDriver()
         hideWorkItem?.cancel()
         model.mode = .hidden
         panel?.orderOut(nil)
+    }
+
+    func checkNoAudioTimeout(nowUptimeNs: UInt64 = AudioLevelBridge.nowUptimeNs()) {
+        guard model.mode == .recording, let startedAtUptimeNs else { return }
+        let elapsed = seconds(from: startedAtUptimeNs, to: nowUptimeNs)
+        model.setNoAudioWarning(meter.checkNoAudioTimeout(elapsedSeconds: elapsed))
+    }
+
+    private func startFrameDriver() {
+        let proxy = DisplayLinkProxy()
+        proxy.owner = self
+        let tick = #selector(DisplayLinkProxy.tick(_:))
+        if let link = panel?.contentView?.displayLink(target: proxy, selector: tick) {
+            displayLink = link
+            link.add(to: .main, forMode: .common)
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60, target: proxy, selector: tick, userInfo: nil, repeats: true)
+            frameTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private func stopFrameDriver() {
+        displayLink?.invalidate()
+        displayLink = nil
+        frameTimer?.invalidate()
+        frameTimer = nil
+        activeBridge = nil
+        startedAtUptimeNs = nil
+        lastTickUptimeNs = nil
+        meter.reset()
+        if renderState.snapshot != .idle { renderState.snapshot = .idle }
+    }
+
+    private func seconds(from start: UInt64, to end: UInt64) -> Double {
+        Double(end >= start ? end - start : 0) / 1_000_000_000
+    }
+
+    private func stepFrame(nowNs: UInt64) {
+        guard model.mode == .recording, let bridge = activeBridge, let startedAtUptimeNs else {
+            stopFrameDriver()
+            return
+        }
+        let dt = lastTickUptimeNs.map { seconds(from: $0, to: nowNs) } ?? (1.0 / 60)
+        lastTickUptimeNs = nowNs
+        let elapsed = seconds(from: startedAtUptimeNs, to: nowNs)
+        let levels = bridge.consumeForFrame(nowNs: nowNs)
+        let snapshot = meter.advance(displayLevel: levels.displayLevel, pcmVoiceLevel: levels.pcmVoiceLevel,
+                                     dt: dt, elapsedSeconds: elapsed)
+        if snapshot != renderState.snapshot { renderState.snapshot = snapshot }
+        model.setNoAudioWarning(snapshot.noAudioWarning)
     }
 
     private func presentPanel() {
@@ -323,7 +336,7 @@ final class WaveformOverlayController {
         if let existing = panel {
             return existing
         }
-        let hosting = NSHostingView(rootView: WaveformPillView(model: model))
+        let hosting = NSHostingView(rootView: WaveformPillView(model: model, renderState: renderState))
         hosting.sizingOptions = []
         hosting.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight)
         hosting.autoresizingMask = [.width, .height]

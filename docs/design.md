@@ -9,7 +9,8 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
   -> 检查配置和麦克风权限，启动采集后弹出 NSPanel (.nonactivatingPanel) 胶囊 + 可选静音系统外放 + AVAudioEngine (16kHz / 1ch / Int16 PCM，提示音默认静音可按需开启)
      |-- 读取前台应用名与焦点窗口标题（复用辅助功能权限、80ms 超时、80 字截断，不抓正文）
      |-- 同步增量写入 ~/.config/echo/recordings/pending/<id>.wav（长录音本地兜底）
-     |-- dBFS 对数电平 + 显示层软自适应增益驱动 15 柱中心对称实时声波（无声 4.5s 自动提醒查麦）
+     |-- 电平显示：可选 AVAudioSinkNode + 录音 tap 的 20 ms 短窗 → 双槽桥接 → CADisplayLink → Canvas 绘制红点与 15 柱声波
+     |-- 无声提醒：仅按转换后的 16 kHz PCM 确认语音，开录满 4.5 秒仍未确认则提示检查麦克风
      `-- 并行建连阿里云百炼 qwen3-asr-flash-realtime（握手与重连期间按序缓存音频，超限丢片时保留 WAV 并告警）
            (OpenAI-Beta: realtime=v1, turn_detection: server_vad, corpus.text 注入个人词表, 留空 language)
   -> 再次按 Option+E 结束
@@ -27,8 +28,17 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 - 主线程按 `idle → starting → recording → polishing → idle` 管理录音。配置和 ASR Key 通过检查后即绑定本次 `ActiveSession` 的 UUID 和 Esc，再请求麦克风权限。异步恢复、界面回调和最终清理都校验 UUID。只有空闲且已启用润色时可在历史中重新润色，重试使用独立会话，不启动采集和 ASR。
 - 会话记录开始时的 `startPID` 和停录时的 `targetPID`。停录取消窗口查询，管线在收尾前复核 PID。PID 改变或任一不可用时，丢弃开始时的窗口标题，最多使用停录时可确认的应用名，在首次落盘时写入 `disableRecentHistory: true`，首次润色和后续重试均不构建 `RecentHistoryContext`（包括两个进程显示名相同的情况）。其余记录省略此字段，旧 JSONL 解码为 `nil`。快照比较包含此标记，合并时保留已落盘的禁用决定。迟到的辅助功能回调不能覆盖切换后的上下文；历史与 LLM 使用同一份停录快照。
 - `OverlayMode` 区分菜单和会话提示。显示声波或整理进度时，历史复制仍写剪贴板，菜单提示不改变浮窗模式或自动隐藏计时；当前会话的完成、取消及错误提示仍可显示。
-- 每次录音独占引擎与转换器。tap 在锁内转换、按序投递 3200 B 分片，锁外计算电平。停录在锁外移除 tap 并停引擎，锁内以 `.endOfStream` 排空尾帧并结束流。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
+- 每次录音独占引擎、转换器与 `AudioLevelBridge`。输入节点输出为 1～8 声道 Float32 时，先连接 `AVAudioSinkNode`，复核输出格式后用 `format: nil` 安装录音 tap。双路启动抛错时完整停止失败实例，清空桥接，用新引擎和新音频流重试一次纯 `installTap`。其他格式直接走纯 tap。
+- tap 在锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
 - 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采，最多等待 2 秒让本地分片写入，再回写已写入部分的 WAV 头，不等待网络。静音仅恢复 Echo 改动的通道；失败通道再试一次，仍失败时保留状态并提示。
+
+### 录音电平与浮窗刷新
+
+- sink 只供显示。实时回调逐声道计算线性峰值和均方值，取最强声道，避免空闲声道稀释音量。回调不分配堆内存、不调度任务、不做对数运算；以 `os_unfair_lock_trylock` 写入独立槽，抢锁失败只丢本次显示采样。tap 按 320 样本（20 ms）统计峰值、末窗、最大纯 RMS 和活跃窗数，另槽保存。两路均不改变 WAV 或 ASR 数据。
+- `MeterSourceSelector` 优先显示 sink，帧间保持 45 ms，之后自然回落，超过 250 ms 无新样本才切回 tap。tap 首帧取峰值，之后取末窗，180 ms 过期；切源不重放已消费的峰值。显示幅度取 RMS 和 0.55 倍峰值的较大者，在 −52 至 −10 dBFS 间归一化后取 0.82 次幂。
+- `WaveformMeter` 跟踪底噪和会话峰值，按帧间隔做指数平滑，视觉步长最多 100 ms。柱高起音／回落时间常数为 12／130 ms，红点光晕为 15／140 ms。15 柱共用当前包络，按中心距离对称加权，不缓存外圈历史帧。
+- 语音确认只用 tap 的纯 RMS。映射值 ≥ 0.14 的短窗每个提供 20 ms 有效期，最多 180 ms；忽略开录后最初 220 ms 的提示音时段，超过底噪余量的有效输入连续达到 100 ms 才确认。以采集成功时的单调时钟为起点，满 4.5 秒仍未确认则提醒；确认后本次录音不再提醒。即使没有音频回调或显示帧，0.5 秒计时器也会检查超时。
+- 录音时主线程通过面板内容视图的 `CADisplayLink` 在主运行循环 `.common` 模式逐帧取样，无法创建时用 60 Hz 计时器。只有快照变化才通知独立的 `Canvas` 子视图，绘制不推进状态、不叠加隐式动画。无声提醒仅在布尔值变化时通知胶囊。进入整理、显示会话提示、隐藏或退出时立即停帧并解绑会话，被拦截的菜单提示不影响录音。
 
 ### 热键与剪贴板
 
@@ -108,5 +118,5 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 - 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`bash -n scripts/install.sh`、`./scripts/build-app.sh`、`git diff --check`。安装脚本只检查语法，不执行安装。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
 - 覆盖率脚本用 SwiftPM 的 `.build/coverage` 独立插桩，动态查询二进制路径。每次执行创建独立临时配置和 profile，退出时清理；Swift 测试失败即返回原退出码。加 `--html` 可在 `.build/coverage/html/index.html` 查看逐行结果。
 - 仅统计 `Sources/EchoCore/*.swift`。每个文件必须出现在 LLVM 导出中，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
-- 离线测试通过替身验证服务协议和失败处理，CLI 收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。应用菜单与浮窗的判断逻辑在 EchoCore 测试，不等于已验证真实 URLSession 传输、系统热键、麦克风或跨应用粘贴。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
+- 离线测试通过替身验证服务协议和失败处理，CLI 收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。EchoCore 用合成 PCM 与模拟时钟验证短窗统计、双源切换、不同帧率下的起音与回落、语音确认和无声超时，另测菜单与浮窗提示优先级。覆盖率不包含 EchoApp；真实 URLSession 传输、系统热键、麦克风、浮窗刷新与跨应用粘贴仍需真机验证。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
 - [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 15 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。

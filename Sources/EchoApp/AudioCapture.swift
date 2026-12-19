@@ -79,22 +79,22 @@ enum AudioCapture {
 
     @MainActor
     static func start(
-        onLevel: @escaping @Sendable (Float) -> Void,
+        levelBridge: AudioLevelBridge,
         onInterruption: @escaping @MainActor () -> Void
     ) throws -> CaptureSession {
         guard defaultInputDevice() != nil else { throw AudioCaptureError.invalidInputFormat }
-        let session = CaptureSession(onLevel: onLevel, onInterruption: onInterruption)
-        try session.start()
-        return session
+        let session = CaptureSession(levelBridge: levelBridge, onInterruption: onInterruption)
+        return try session.start()
     }
 }
 
 /// Engine and observer lifetime are main-thread only. The tap shares only the locked converter state.
 final class CaptureSession: @unchecked Sendable {
     let chunks: AsyncStream<Data>
-    private let onLevel: @Sendable (Float) -> Void
+    private let levelBridge: AudioLevelBridge
     private let onInterruption: @MainActor () -> Void
     @MainActor private var engine: AVAudioEngine?
+    @MainActor private var sinkNode: AVAudioSinkNode?
     @MainActor private var observer: NSObjectProtocol?
     @MainActor private var hasTapInstalled = false
 
@@ -108,39 +108,69 @@ final class CaptureSession: @unchecked Sendable {
     private let chunkTargetBytes = AudioFormat.bytesPerSecond / 10
 
     fileprivate init(
-        onLevel: @escaping @Sendable (Float) -> Void,
+        levelBridge: AudioLevelBridge,
         onInterruption: @escaping @MainActor () -> Void
     ) {
         let (stream, continuation) = AsyncStream<Data>.makeStream()
         chunks = stream
         chunkContinuation = continuation
-        self.onLevel = onLevel
+        self.levelBridge = levelBridge
         self.onInterruption = onInterruption
     }
 
     @MainActor
-    fileprivate func start() throws {
+    fileprivate func start(allowSink: Bool = true) throws -> CaptureSession {
+        do {
+            try startEngine(allowSink: allowSink)
+            return self
+        } catch {
+            let retryTapOnly = allowSink && sinkNode != nil
+            stop(drainTail: false)
+            guard retryTapOnly else { throw error }
+
+            // The failed attempt's stream is finished. Never reuse its converter or callbacks.
+            levelBridge.reset()
+            let fallback = CaptureSession(levelBridge: levelBridge, onInterruption: onInterruption)
+            return try fallback.start(allowSink: false)
+        }
+    }
+
+    @MainActor
+    private func startEngine(allowSink: Bool) throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let hardware = input.inputFormat(forBus: 0)
         let source = input.outputFormat(forBus: 0)
-        guard hardware.sampleRate > 0, hardware.channelCount > 0,
-              source.sampleRate > 0, source.channelCount > 0 else {
+        guard hardware.sampleRate.isFinite, hardware.sampleRate > 0, hardware.channelCount > 0,
+              source.sampleRate.isFinite, source.sampleRate > 0, source.channelCount > 0 else {
+            throw AudioCaptureError.invalidInputFormat
+        }
+        self.engine = engine
+        if allowSink && source.commonFormat == .pcmFormatFloat32 && source.channelCount <= 8 {
+            let sink = Self.makeSinkNode(source: source, bridge: levelBridge)
+            engine.attach(sink)
+            sinkNode = sink
+            engine.connect(input, to: sink, format: source)
+        }
+
+        // Connecting sets the output bus format. A second explicit format would override it.
+        let tapFormat = sinkNode == nil ? source : input.outputFormat(forBus: 0)
+        guard tapFormat.sampleRate.isFinite, tapFormat.sampleRate > 0, tapFormat.channelCount > 0 else {
             throw AudioCaptureError.invalidInputFormat
         }
         guard let target = AVAudioFormat(
             commonFormat: .pcmFormatInt16, sampleRate: Double(AudioFormat.sampleRate),
             channels: AVAudioChannelCount(AudioFormat.channels), interleaved: true
-        ), let converter = AVAudioConverter(from: source, to: target) else {
+        ), let converter = AVAudioConverter(from: tapFormat, to: target) else {
             throw AudioCaptureError.converterCreationFailed
         }
 
-        self.engine = engine
         stateLock.withLock {
             self.converter = converter
             targetFormat = target
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: source) { @Sendable [weak self] buffer, _ in
+        let requestedFormat = sinkNode == nil ? source : nil
+        input.installTap(onBus: 0, bufferSize: 1024, format: requestedFormat) { @Sendable [weak self] buffer, _ in
             self?.process(buffer)
         }
         hasTapInstalled = true
@@ -154,13 +184,8 @@ final class CaptureSession: @unchecked Sendable {
             }
         }
 
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
-            stop(drainTail: false)
-            throw error
-        }
+        engine.prepare()
+        try engine.start()
     }
 
     /// Detect a disconnected device even if its notification is still queued on the main thread.
@@ -177,6 +202,10 @@ final class CaptureSession: @unchecked Sendable {
             hasTapInstalled = false
         }
         engine.stop()
+        if let sinkNode {
+            engine.detach(sinkNode)
+            self.sinkNode = nil
+        }
 
         let complete = stateLock.withLock {
             stopped = true
@@ -196,6 +225,48 @@ final class CaptureSession: @unchecked Sendable {
             targetFormat = nil
         }
         return wasRunning && complete
+    }
+
+    private static func makeSinkNode(source: AVAudioFormat, bridge: AudioLevelBridge) -> AVAudioSinkNode {
+        let isInterleaved = source.isInterleaved
+        let channelCount = Int(source.channelCount)
+        return AVAudioSinkNode { @Sendable _, frameCount, inputData in
+            guard frameCount > 0 else { return noErr }
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+            guard buffers.count > 0 else { return noErr }
+            let stride = isInterleaved ? max(1, min(8, Int(buffers[0].mNumberChannels))) : 1
+            let channels = min(channelCount, isInterleaved ? stride : buffers.count)
+            var peak = 0.0
+            var bestSum = 0.0
+            var bestCount = 0
+
+            // Scan channels separately so unused interface inputs cannot dilute the microphone.
+            for channel in 0..<channels {
+                let buffer = buffers[isInterleaved ? 0 : channel]
+                guard let data = buffer.mData else { continue }
+                let samples = data.assumingMemoryBound(to: Float.self)
+                let frames = min(Int(frameCount), Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * stride))
+                let offset = isInterleaved ? channel : 0
+                var sum = 0.0
+                var count = 0
+                for frame in 0..<frames {
+                    let sample = Double(samples[frame * stride + offset])
+                    guard sample.isFinite else { continue }
+                    peak = max(peak, abs(sample))
+                    sum += sample * sample
+                    count += 1
+                }
+                if count > 0 && (bestCount == 0 || sum * Double(bestCount) > bestSum * Double(count)) {
+                    bestSum = sum
+                    bestCount = count
+                }
+            }
+            if bestCount > 0 {
+                bridge.tryWriteSinkFromRealtimeThread(peak: peak, sumSquares: bestSum, sampleCount: bestCount,
+                                                      uptimeNs: AudioLevelBridge.nowUptimeNs())
+            }
+            return noErr
+        }
     }
 
     private func process(_ input: AVAudioPCMBuffer) {
@@ -230,7 +301,10 @@ final class CaptureSession: @unchecked Sendable {
             }
             return appendLocked(output)
         }
-        if let pcm { onLevel(AudioFormat.rmsLevel(pcm16Data: pcm)) }
+        if let pcm {
+            let metrics = AudioFormat.shortWindowMetrics(pcm16Data: pcm)
+            levelBridge.writeTap(metrics: metrics, uptimeNs: AudioLevelBridge.nowUptimeNs())
+        }
     }
 
     private func conversionFailedLocked() {

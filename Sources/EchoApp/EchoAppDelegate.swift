@@ -16,6 +16,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private final class ActiveSession {
         let id: UUID
         let pipeline: RecordingPipeline
+        let levelBridge = AudioLevelBridge()
+        var startedAtUptimeNs: UInt64 = 0
         var captureSession: CaptureSession?
         let drained = DispatchGroup()
         var drainTask: Task<Void, Never>?
@@ -63,6 +65,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         stopElapsedTimer()
+        overlay.hide()
         let session = activeSession
         activeSession = nil
         session?.captureSession?.stop(drainTail: true)
@@ -272,12 +275,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 let capture = try AudioCapture.start(
-                    onLevel: { [weak self] level in
-                        Task { @MainActor in
-                            guard let self, self.activeSession?.id == id, case .recording = self.state else { return }
-                            self.overlay.model.pushLevel(level)
-                        }
-                    },
+                    levelBridge: session.levelBridge,
                     onInterruption: { [weak self] in
                         guard let self, self.activeSession?.id == id, case .recording = self.state else { return }
                         self.stopAndPolish(interrupted: true)
@@ -288,6 +286,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     await pipe.cancel()
                     return
                 }
+                session.startedAtUptimeNs = AudioLevelBridge.nowUptimeNs()
                 session.captureSession = capture
                 let drained = session.drained
                 drained.enter()
@@ -302,7 +301,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 let now = Date()
                 self.state = .recording(startedAt: now)
-                self.overlay.showRecording()
+                self.overlay.showRecording(bridge: session.levelBridge, startedAtUptimeNs: session.startedAtUptimeNs)
                 SoundFeedback.play(.start, enabled: self.config.interactionSounds)
                 if self.config.muteBackgroundAudio {
                     self.audioMuteController.muteForRecording(delayMs: self.config.interactionSounds ? 140 : 0)
@@ -471,13 +470,16 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startElapsedTimer(since start: Date, sessionID: UUID) {
         stopElapsedTimer()
-        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.activeSession?.id == sessionID, case .recording = self.state else { return }
+                self.overlay.checkNoAudioTimeout()
                 self.overlay.model.elapsedText = self.formatElapsed(Date().timeIntervalSince(start))
                 self.updateStatusBarAppearance()
             }
         }
+        elapsedTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func stopElapsedTimer() {

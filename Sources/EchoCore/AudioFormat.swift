@@ -16,6 +16,20 @@ public enum AudioError: Error, LocalizedError {
     }
 }
 
+package struct PCMShortWindowMetrics: Sendable, Equatable {
+    package let peakMeterLevel: Float
+    package let tailMeterLevel: Float
+    package let maxWindowRMSLevel: Float
+    package let activeWindowCount: Int
+
+    package init(peakMeterLevel: Float, tailMeterLevel: Float, maxWindowRMSLevel: Float, activeWindowCount: Int) {
+        self.peakMeterLevel = peakMeterLevel
+        self.tailMeterLevel = tailMeterLevel
+        self.maxWindowRMSLevel = maxWindowRMSLevel
+        self.activeWindowCount = activeWindowCount
+    }
+}
+
 public enum AudioFormat {
     public static let sampleRate: Int = 16_000
     public static let channels: Int = 1
@@ -45,6 +59,56 @@ public enum AudioFormat {
         let maxDB = -12.0
         let normalized = max(0.0, min(1.0, (db - minDB) / (maxDB - minDB)))
         return Float(pow(normalized, 1.2))
+    }
+
+    /// Peak assistance is for display only. Pass zero peak for speech confirmation.
+    package static func meterLevel(rms: Double, peak: Double) -> Float {
+        let safeRMS = rms.isFinite ? min(1, max(0, rms)) : 0
+        let safePeak = peak.isFinite ? min(1, max(0, peak)) : 0
+        let effective = max(safeRMS, safePeak * 0.55)
+        guard effective > 1e-6 else { return 0 }
+
+        let db = 20 * log10(effective)
+        let minDB = -52.0
+        let maxDB = -10.0
+        let normalized = min(1, max(0, (db - minDB) / (maxDB - minDB)))
+        return Float(pow(normalized, 0.82))
+    }
+
+    /// Scan complete PCM16LE samples once, including a final partial window.
+    package static func shortWindowMetrics(
+        pcm16Data: Data, windowSamples: Int = 320
+    ) -> PCMShortWindowMetrics {
+        let sampleCount = pcm16Data.count / bytesPerSample
+        let windowSize = max(1, windowSamples)
+        var peakLevel: Float = 0
+        var tailLevel: Float = 0
+        var maxRMS: Float = 0
+        var activeCount = 0
+
+        pcm16Data.withUnsafeBytes { bytes in
+            var start = 0
+            while start < sampleCount {
+                let count = min(windowSize, sampleCount - start)
+                var sumSquares = 0.0
+                var peak = 0.0
+                for i in start..<(start + count) {
+                    let raw = bytes.loadUnaligned(fromByteOffset: i * bytesPerSample, as: Int16.self)
+                    let sample = Double(Int16(littleEndian: raw)) / 32768.0
+                    sumSquares += sample * sample
+                    peak = max(peak, abs(sample))
+                }
+                let rms = sqrt(sumSquares / Double(count))
+                let rmsLevel = meterLevel(rms: rms, peak: 0)
+                tailLevel = meterLevel(rms: rms, peak: peak)
+                peakLevel = max(peakLevel, tailLevel)
+                maxRMS = max(maxRMS, rmsLevel)
+                if rmsLevel >= 0.14 { activeCount += 1 }
+                start += count
+            }
+        }
+        return PCMShortWindowMetrics(peakMeterLevel: peakLevel, tailMeterLevel: tailLevel,
+                                     maxWindowRMSLevel: maxRMS, activeWindowCount: activeCount)
     }
 
     public static func makeWAVHeader(
