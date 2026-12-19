@@ -22,19 +22,20 @@ extension TestRunner {
             # comment
             // slash comment
             Echo
-            WandaBot
+            Wanda Bot
             echo
-            Wander Bot -> WandaBot
+            Wander Bot -> Wanda Bot
             AntiGravity => Antigravity
             i link → iLink
             """
             let vocab = Vocab.parse(raw)
-            try expect(vocab.terms == ["Echo", "WandaBot", "Antigravity", "iLink"], "unexpected terms: \(vocab.terms)")
+            try expect(vocab.terms == ["Echo", "Wanda Bot", "Antigravity", "iLink"], "unexpected terms: \(vocab.terms)")
             try expect(vocab.mappings.count == 3, "expected 3 mappings")
-            try expect(vocab.mappings[0] == VocabMapping(wrong: "Wander Bot", right: "WandaBot"), "mapping mismatch")
-            try expect(vocab.asrCorpusText() == "Echo, WandaBot, Antigravity, iLink", "corpus mismatch")
-            try expect(vocab.asrCorpusText(maxChars: 14) == "Echo, WandaBot", "corpus maxChars cap failed")
-            try expect(vocab.llmPromptSection().contains("Wander Bot -> WandaBot"), "llm prompt missing mapping")
+            try expect(vocab.mappings[0] == VocabMapping(wrong: "Wander Bot", right: "Wanda Bot"), "mapping mismatch")
+            try expect(vocab.asrCorpusText() == "Echo, Wanda Bot, Antigravity, iLink", "corpus mismatch")
+            try expect(vocab.asrCorpusText(maxChars: 15) == "Echo, Wanda Bot", "corpus maxChars cap failed")
+            try expect(vocab.asrCorpusText(maxChars: 14) == "Echo", "truncated a multi-word term")
+            try expect(vocab.llmPromptSection().contains("Wander Bot -> Wanda Bot"), "llm prompt missing mapping")
         }
 
         await runTest("hotkeyPhysicalEqualityAndDisplay") {
@@ -52,18 +53,19 @@ extension TestRunner {
         }
 
         await runTest("hotkeyRejectsInvalidCombinations") {
-            let cases: [(HotkeyConfig, HotkeyValidationError)] = [
-                (HotkeyConfig(key: "invalid"), .invalidKey("invalid")),
-                (HotkeyConfig(modifiers: []), .missingModifiers),
-                (HotkeyConfig(modifiers: [""]), .unknownModifier("")),
-                (HotkeyConfig(modifiers: ["option", "bogus"]), .unknownModifier("bogus"))
+            let cases: [(HotkeyConfig, HotkeyValidationError, String)] = [
+                (HotkeyConfig(key: "invalid"), .invalidKey("invalid"), "无效的热键按键：invalid"),
+                (HotkeyConfig(modifiers: []), .missingModifiers, "热键至少需要一个修饰键"),
+                (HotkeyConfig(modifiers: [""]), .unknownModifier(""), "未知热键修饰键："),
+                (HotkeyConfig(modifiers: ["option", "bogus"]), .unknownModifier("bogus"), "未知热键修饰键：bogus")
             ]
-            for (config, expected) in cases {
+            for (config, expected, message) in cases {
                 do {
                     _ = try NormalizedHotkey(config)
                     throw TestFailure(description: "accepted invalid shortcut")
                 } catch let error as HotkeyValidationError {
                     try expect(error == expected, "wrong validation error")
+                    try expect(error.localizedDescription == message, "menu must identify the invalid key or modifier")
                 }
             }
         }
@@ -77,6 +79,16 @@ extension TestRunner {
 
             let llmEnv = LLMConfig(apiKey: "", apiKeyEnv: "TEST_LLM_KEY")
             try expect(llmEnv.resolvedAPIKey(environment: ["TEST_LLM_KEY": "llm-secret"]) == "llm-secret", "llm env fallback failed")
+        }
+
+        await runTest("partialConfigPreservesDefaultsAndExplicitThinking") {
+            let decoder = JSONDecoder()
+            let empty = try decoder.decode(EchoConfig.self, from: Data(#"{"llm":{}}"#.utf8))
+            try expect(empty == EchoConfig(), "empty LLM block changed default credentials, model or limits")
+            let partial = try decoder.decode(EchoConfig.self, from: Data(#"{"llm":{"disableThinking":false,"chunkTargetChars":600}}"#.utf8))
+            try expect(partial.llm == LLMConfig(disableThinking: false, chunkTargetChars: 600),
+                       "missing effort should follow disableThinking without resetting chunk overrides")
+            try expect(partial.llm.reasoningEffort.isEmpty, "implicitly disabled thinking")
         }
 
         await runTest("legacyConfigDecodingBackwardsCompatibility") {
@@ -137,6 +149,8 @@ extension TestRunner {
                 let custom = root.appendingPathComponent("custom.txt")
                 try expect(EchoConfig(vocabPath: custom.path).resolvedVocabURL == custom, "custom path ignored")
 
+                try expect(EchoPaths.historyFile == root.appendingPathComponent("paths/history/entries.jsonl"),
+                           "history escaped the isolated config directory")
                 let dirs = [EchoPaths.configDirectory, EchoPaths.historyDirectory, EchoPaths.recordingsDirectory]
                 try EchoPaths.ensureDirectories()
                 for dir in dirs {
@@ -189,6 +203,11 @@ extension TestRunner {
         await runTest("customConfigDoesNotCreateGlobalDirectories") {
             let global = root.appendingPathComponent("unused")
             try withConfigDirectory(global) {
+                let export = root.appendingPathComponent("export/config.json")
+                let settings = EchoConfig(historyLimit: 4)
+                try ConfigLoader.save(settings, to: export)
+                try expect(try permissions(export.deletingLastPathComponent()) == 0o700, "insecure export directory")
+                try expect(try ConfigLoader.readIfPresent(from: export) == settings, "export lost custom settings")
                 let file = root.appendingPathComponent("external/nested/custom.json")
                 var config = try ConfigLoader.load(from: file)
                 try expect(config == EchoConfig(), "first custom load should create defaults")

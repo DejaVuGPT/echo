@@ -101,7 +101,7 @@ extension TestRunner {
     func realtimeASRTests() async {
         await runTest("realtimeEventParsingAndAccumulator") {
             let cfg = ASRConfig()
-            let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: cfg, corpusText: "Echo, WandaBot")
+            let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: cfg, corpusText: "Echo, Wanda Bot")
             try expect(updateJSON.contains("\"server_vad\""), "missing server_vad")
             try expect(updateJSON.contains("\"corpus\""), "missing corpus")
             try expect(!updateJSON.contains("\"language\""), "language should be omitted for mixed zh/en")
@@ -132,6 +132,31 @@ extension TestRunner {
             try expect(TranscriptAccumulator.joinSegments(["你好", "世界"]) == "你好世界", "CJK segments should join without space")
         }
 
+        await runTest("realtimeSparseAndUnknownEvents") {
+            let cases: [(String, RealtimeServerEvent)] = [
+                ("{", .ignored(type: "unparseable")),
+                (#"{"type":"new.event"}"#, .ignored(type: "new.event")),
+                (#"{"type":"conversation.item.input_audio_transcription.text"}"#, .partialText(text: "", stash: "")),
+                (#"{"type":"conversation.item.input_audio_transcription.delta","delta":null}"#, .deltaText(delta: "")),
+                (#"{"type":"conversation.item.input_audio_transcription.completed"}"#, .completed(transcript: "")),
+                (#"{"type":"conversation.item.input_audio_transcription.failed"}"#,
+                 .serverError(code: nil, message: "转写失败")),
+                (#"{"type":"conversation.item.input_audio_transcription.failed","error":{"code":"bad","message":"audio"}}"#,
+                 .serverError(code: "bad", message: "audio")),
+                (#"{"type":"error","message":"busy"}"#, .serverError(code: nil, message: "busy")),
+                (#"{"type":"error"}"#, .serverError(code: nil, message: "未知服务端错误"))
+            ]
+            for (json, expected) in cases {
+                let event = RealtimeEventParser.parse(jsonString: json)
+                try expect(event == expected, "wrong sparse event: \(json)")
+                var acc = TranscriptAccumulator()
+                acc.apply(.completed(transcript: "已确认"))
+                acc.apply(event)
+                try expect(acc.completedSegments == ["已确认"] && acc.liveText == "已确认",
+                           "sparse event changed the confirmed transcript")
+            }
+        }
+
         await runTest("injectedWebSocketLifecycle") {
             let socket = TestSocket()
             let client = DashScopeRealtimeASR(
@@ -156,6 +181,8 @@ extension TestRunner {
             let client = plan.client()
             try await client.start()
             try await eventually("fallback did not send update") { await gate.waiting }
+            try await client.start()
+            try expect(plan.opened == 1, "duplicate start reopened a configuring connection")
             socket.emit("session.created")
             socket.emit("session.updated")
             try await eventually("early ack not processed") { plan.events("<- session.updated") == 1 }

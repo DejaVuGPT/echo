@@ -108,7 +108,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let starter = """
             # Echo 个人词表（每行一个词条，支持 错词 -> 正确词）
             Echo
-            WandaBot
+            Wanda Bot
             Paseo
             DeepSeek
             Qwen3-ASR

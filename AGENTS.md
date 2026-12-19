@@ -1,39 +1,54 @@
 # AGENTS.md
 
-Echo 是纯个人自用的极简 macOS 菜单栏语音转文字工具（纯 Swift 单体应用）。
+Echo 是个人自用的极简 macOS 菜单栏语音输入工具。
+核心路径：全局热键 → 采集与实时转写 → 保存原文 → 可选润色 → 安全粘贴或复制。
 
-## 1. 产品定位与反膨胀边界
+## 产品边界
 
-- 定位：个人 macOS 桌面端实时语音输入工具，核心链路为 `Option+E` -> `AVAudioEngine` 16kHz PCM -> 阿里云百炼 `qwen3-asr-flash-realtime`（`server_vad`）-> Ollama Cloud / DeepSeek 非思考模型润色 -> 备份并恢复剪贴板 `Cmd+V` 上屏。
-- 明确不做：移动端、商业化账号/计费、复杂 UI 小精灵、情感分析、多模式状态机、`InputMethodKit`、本地重型 ASR/LLM 守护进程，以及结果黑盒缓存（杜绝串话）。
-- 不引入第三方 Swift 包依赖，不创建 `.xcodeproj` 工程文件；坚持 Swift Package Manager（`Package.swift`）+ `scripts/build-app.sh` 命令行打包，在仅安装 CommandLineTools 的 Mac Studio 上即可完整编译测试。
-- 未来 Wanda Cloud 的服务端语音转写服务属于独立的 Node.js 宿主机内部服务，在 `wanda-cloud` 仓内推进；本仓仅沉淀可复用的词表格式、ASR 参数与润色 Prompt 规范（详见 `docs/design.md`）。
+- 不做移动端、商业账号或计费、复杂浮窗、多模式输入法或情感分析。
+- 不引入本地重型 ASR/LLM 守护进程或可能串话的结果缓存。
+- Wanda Cloud 服务端另仓维护。本仓只沉淀可复用的词表、ASR 参数与 Prompt 规范。
 
-## 2. 目录结构
+## 文档职责
 
-- `Sources/EchoCore/`：无 UI 核心库（配置、双层词表、16kHz WAV 读写、百炼 Realtime 客户端与重连、流式润色器、防丢稿历史与管线）。
-- `Sources/EchoApp/`：极薄 macOS 菜单栏壳（Carbon 全局热键、`AVAudioEngine` 采集、非激活 `NSPanel` 底部波形浮窗、剪贴板安全粘贴）。
-- `Sources/EchoCLI/`：`echo-cli` 命令行联调与音频回放工具（`doctor` / `polish` / `replay` / `history`）。
-- `Tests/EchoCoreTests/`：零 Xcode 依赖的单元测试可执行体（`swift run echo-tests`）。
-- `scripts/`：打包脚本 `build-app.sh`、双机同步脚本 `deploy-macbook.sh`、样本对比评测脚本 `benchmark-samples.py`。
-- `docs/design.md`：架构、协议、长录音容错与演进备忘。
+| 文件 | 主责 |
+| --- | --- |
+| `README.md` | 使用入口、配置路径、构建与联调命令、CI |
+| `docs/design.md` | 模块边界、协议、时序、容错、参数与设计依据 |
+| `TODO.md` | 里程碑、当前版本进度与待验证的真机场景 |
+| `config.example.json` | 可解码的示例配置与默认值，凭据留空 |
+| `vocab.example.txt` | 公开词条、误听映射与格式示例 |
 
-## 3. 安全与配置红线
+改动归入对应主文档；涉及用户操作时同步 README，涉及配置或词表时同步模板。
+协议、参数、Prompt 或架构变更同步设计文档。不要在本文件重复易变的实现细节。
 
-- 运行时配置、API Key、个人词表、历史记录与临时录音统一位于 `~/.config/echo/`（目录 `0700`，`config.json` 与 `entries.jsonl` 权限 `0600`）。
-- 严禁将任何真实 API Key、个人录音 `.wav`/`.ogg`、私人历史记录或主机隐私地址提交至 Git 仓库，也不得在日志或终端输出中打印明文密钥。
-- macOS 体验红线：
-  - 全局热键必须走 Carbon `RegisterEventHotKey` 干净吞掉 `Option+E` 死键，不请求「输入监控」权限。
-  - 底部波形浮窗必须使用 `NSPanel` + `.nonactivatingPanel`，绝不抢走前台应用焦点。
-  - 每次录音同步增量写本地 WAV 留底，按结束键先落盘 ASR 原文再调润色，保证十几分钟长口述在任何网络异常下不丢稿。
+## 十条硬红线
 
-## 4. 开发与交付验证
+1. 应用纯 Swift，使用 SwiftPM 和命令行打包。零第三方依赖，不建 Xcode 工程，纯 CommandLineTools 可完整编译测试。
+2. `EchoCore` 只依赖 Foundation，不引入 AppKit、Carbon、AVFoundation 或 CoreAudio。可测试的业务状态与算法留在核心库，平台资源生命周期由 `EchoApp` 管理。
+3. 全局热键使用 Carbon `RegisterEventHotKey`，不申请输入监控；浮窗使用非激活 `NSPanel`，不抢焦点。
+4. 本地 WAV 保序、增量写入，不等待网络。网络异常不得误删唯一录音。
+5. ASR 原文成功落盘后才允许润色；文件写入失败必须报告，不得当作成功。
+6. 会话资源有明确所有者，旧任务不得修改新会话。所有出口清理 tap 和临时热键，恢复静音。
+7. 测试、CLI 开发调试和批量评测默认隔离。使用临时 `ECHO_CONFIG_DIR`，不得触碰或污染真实 `~/.config/echo/`。
+8. 不抓取屏幕或编辑器正文，不读剪贴板历史，不跨应用注入最近历史。密钥和敏感错误正文不得写入日志、历史或仓库，也不得打印。
+9. 交付前必须通过下列四项验证；不要跳过失败项、删错误分支或用无断言测试凑覆盖率。
+10. 覆盖 `/Applications/Echo.app`、运行 `scripts/deploy-macbook.sh` 双机同步或修改远程配置须逐项获得明确授权。普通改动不替换运行中的 App。
 
-每次修改代码后、交付前必须依次通过：
+## 开发与验证
+
+- `Sources/EchoCLI/` 用于命令行联调；`Tests/EchoCoreTests/` 为离线 Swift 测试可执行体。
+- 开发中可用 `swift run echo-tests` 快速回归。网络和并发场景优先使用替身与可控事件。
+- 真机与联网验收须另行确认。私人录音、词表、历史、评测报告和主机地址不入库。
+- 运行时目录权限 `0700`，配置、历史与录音文件权限 `0600`。
+
+交付前在仓库根目录依次执行：
 
 ```bash
-swift run echo-tests
+./scripts/test-coverage.sh
+python3 -m unittest Tests/test_benchmark_samples.py
+swift build --product echo-cli
 ./scripts/build-app.sh
 ```
 
-涉及协议、参数、Prompt 或架构调整时，同步更新 `docs/design.md` 与 `README.md`。
+最后检查 `git diff --check`、差异和未跟踪文件。发布包只生成在当前工作区的 `build/Echo.app`。

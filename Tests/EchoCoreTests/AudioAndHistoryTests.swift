@@ -77,7 +77,9 @@ extension TestRunner {
             do {
                 _ = try WAVWriter(url: url)
                 throw TestFailure(description: "overwrote an existing file")
-            } catch AudioError.ioFailed {}
+            } catch let error as AudioError {
+                try expect(error.localizedDescription.contains("录音文件读写失败：创建 WAV 失败"), "missing exclusive-create error")
+            }
             try expect(try Data(contentsOf: url) == original, "existing recording was modified")
 
             // Read-only descriptors fail deterministically even when the test runs as an admin.
@@ -112,7 +114,10 @@ extension TestRunner {
             do {
                 _ = try AudioFormat.readPCM16(from: wav)
                 throw TestFailure(description: "accepted 44.1 kHz")
-            } catch AudioError.unsupportedFormat {}
+            } catch let error as AudioError {
+                try expect(error.localizedDescription.contains("不支持的音频格式") &&
+                           error.localizedDescription.contains("rate=44100"), "missing rejected sample rate")
+            }
 
             var badChunk = AudioFormat.makeWAVHeader(dataByteCount: 4) + pcm
             badChunk[40] = 8
@@ -135,6 +140,38 @@ extension TestRunner {
                 _ = try AudioFormat.readPCM16AllowingUnfinalizedHeader(from: wav)
                 throw TestFailure(description: "recovery accepted a truncated finalized WAV")
             } catch AudioError.corruptedWAV {}
+        }
+
+        await runTest("wavChunkOrderPaddingAndDiagnostics") {
+            let url = root.appendingPathComponent("chunks.wav")
+            let pcm = Data([1, 2])
+            let valid = AudioFormat.makeWAVHeader(dataByteCount: 2) + pcm
+            var padded = valid
+            // Unknown odd-sized metadata needs a padding byte before the next chunk.
+            padded.insert(contentsOf: [0xFF, 0x00, 0x00, 0x00, 1, 0, 0, 0, 42, 0], at: 12)
+            padded[4] += 10
+            try padded.write(to: url)
+            try expect(try AudioFormat.readPCM16(from: url) == pcm, "metadata padding shifted PCM")
+
+            var shortFormat = valid
+            shortFormat[16] = 14
+            var unordered = valid
+            unordered.replaceSubrange(12..<16, with: "JUNK".utf8)
+            var missingData = valid
+            missingData.replaceSubrange(36..<40, with: "JUNK".utf8)
+            for (bytes, message) in [
+                (shortFormat, "音频数据损坏：fmt 区块过短"),
+                (unordered, "无效 WAV 文件：data 区块出现在 fmt 之前"),
+                (missingData, "无效 WAV 文件：未找到 data 区块")
+            ] {
+                try bytes.write(to: url)
+                do {
+                    _ = try AudioFormat.readPCM16(from: url)
+                    throw TestFailure(description: "accepted malformed chunk structure")
+                } catch let error as AudioError {
+                    try expect(error.localizedDescription == message, "incorrect WAV diagnosis")
+                }
+            }
         }
 
         await runTest("historyDiskRoundTripAndDamagedLines") {

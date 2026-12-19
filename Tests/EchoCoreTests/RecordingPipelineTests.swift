@@ -138,6 +138,59 @@ extension TestRunner {
             try expect(reopened.recent().first?.preferredText == "离线重试", "retry not saved")
         }
 
+        await runTest("pipelinePublicStartRejectsMissingKeyAndCleansRecording") {
+            var f = try RecordingFixture(root)
+            f.config.asr.apiKeyEnv = "ECHO_UNSET_\(UUID())"
+            let pipe = RecordingPipeline(config: f.config, historyStore: f.store)
+            for _ in 0..<2 {
+                let error = try await expectedFailure { try await pipe.start(activeApp: "Echo") }
+                guard case ASRError.missingAPIKey(let env) = error else {
+                    throw TestFailure(description: "failed start left a busy pipeline or lost its error")
+                }
+                try expect(env == f.config.asr.apiKeyEnv, "wrong missing key hint")
+                try expect(try f.wavs().isEmpty && f.store.recent().isEmpty, "failed start left an empty draft")
+            }
+        }
+
+        await runTest("pipelinePublicRetryFailsBeforeTransportWithoutCredentials") {
+            var f = try RecordingFixture(root)
+            f.config.llm.apiKeyEnv = "ECHO_UNSET_\(UUID())"
+            let entry = HistoryEntry(rawText: "保留这份原文")
+            try f.store.upsert(entry)
+            let error = try await expectedFailure {
+                try await RecordingPipeline.retryPolish(entry: entry, config: f.config, historyStore: f.store)
+            }
+            guard case PolishError.missingAPIKey(let env) = error else {
+                throw TestFailure(description: "missing polish key was not reported")
+            }
+            let disk = try f.diskEntry()
+            try expect(env == f.config.llm.apiKeyEnv && disk.errorMessage == error.localizedDescription, "missing retry hint")
+            try expect(disk.status == .polishFailed && disk.preferredText == entry.rawText, "lost raw draft after retry")
+        }
+
+        await runTest("pipelinePublishesUpdatedContextAndOrderedProgress") {
+            let f = try RecordingFixture(root)
+            let rawSaved = Flag()
+            let progressed = Flag()
+            let progress = PolishProgress(generatedChars: 1, totalSourceChars: 2, previewText: "离",
+                                          chunkCount: 1, completedChunks: 0)
+            let pipe = f.pipeline { raw, app, _, publish in
+                try expect(app == "Echo - 标题", "late window title did not reach polisher")
+                publish?(progress)
+                return PolishResult(text: raw + "。", latencyMs: 2)
+            }
+            try await f.record(pipe)
+            let duplicate = try await expectedFailure { try await pipe.start(activeApp: "other") }
+            try expect(duplicate.localizedDescription == "录音尚未结束", "second start replaced active pipeline")
+            await pipe.updateActiveApp("Echo - 标题")
+            let result = try await pipe.finishAndPolish { stage in
+                if case .rawSaved(let entry) = stage, entry.activeApp == "Echo - 标题" { rawSaved.set() }
+                if case .polishing(let value) = stage, rawSaved.isSet, value == progress { progressed.set() }
+            }
+            try expect(progressed.isSet && result?.textToOutput == "离线。", "missing or out-of-order progress")
+            try expect(try f.diskEntry().activeApp == "Echo - 标题", "history did not retain updated window title")
+        }
+
         await runTest("pipelineDefaultsToHistoryStoreRecordingDirectory") {
             let f = try RecordingFixture(root, keep: 1)
             let pipe = RecordingPipeline(

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Replay Typeless samples through a freshly built echo-cli, one private store per sample."""
 
+from __future__ import annotations
+
 import argparse
 from collections import Counter
 import json
