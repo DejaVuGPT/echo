@@ -4,6 +4,8 @@ public enum PolishError: Error, LocalizedError {
     case missingAPIKey(String)
     case invalidEndpoint(String)
     case httpError(statusCode: Int, body: String)
+    case serviceError(String)
+    case incompleteResponse
     case emptyResponse
 
     public var errorDescription: String? {
@@ -14,6 +16,10 @@ public enum PolishError: Error, LocalizedError {
             return "无效的 LLM 接口地址：\(ErrorSanitizer.endpointSummary(url))"
         case .httpError(let status, let body):
             return "润色接口返回 HTTP \(status)：\(ErrorSanitizer.httpSummary(body))"
+        case .serviceError(let summary):
+            return "润色服务报错：\(summary)"
+        case .incompleteResponse:
+            return "润色结果被截断或拦截"
         case .emptyResponse:
             return "润色接口未返回有效文本"
         }
@@ -249,13 +255,16 @@ public enum RecentHistoryContext {
             if age < -5 { continue }
             if age > maxAgeSeconds { break }
 
-            guard let entryApp = baseAppName(from: entry.activeApp),
+            guard entry.isCleanCompletion, let polished = entry.polishedText,
+                  // Older skips copied raw text and recorded nil (automatic) or 0 (retry) latency.
+                  polished != entry.rawText || (entry.polishLatencyMs ?? 0) > 0,
+                  let entryApp = baseAppName(from: entry.activeApp),
                   entryApp.caseInsensitiveCompare(targetApp) == .orderedSame
             else {
                 continue
             }
 
-            let text = entry.preferredText
+            let text = polished
                 .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
                 .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -496,23 +505,34 @@ package enum SSEEvent: Sendable, Equatable {
 public enum SSEChunkParser {
     /// Returns visible content only, preserving the original nil result for [DONE] and reasoning.
     public static func extractDeltaContent(from line: String) -> String? {
-        guard case .delta(let content) = parse(line) else { return nil }
+        guard case .delta(let content) = try? parse(line) else { return nil }
         return content
     }
 
-    package static func parse(_ line: String) -> SSEEvent {
+    fileprivate static func firstChoice(in data: Data) throws -> [String: Any]? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw PolishError.emptyResponse
+        }
+        if let error = json["error"], !(error is NSNull) {
+            throw PolishError.serviceError(ErrorSanitizer.llmErrorSummary(error))
+        }
+        guard let first = (json["choices"] as? [[String: Any]])?.first else { return nil }
+        // Some streaming providers serialize an unset finish reason as "" instead of null.
+        if let reason = first["finish_reason"], !(reason is NSNull) {
+            guard let value = reason as? String, value.isEmpty || value == "stop" else {
+                throw PolishError.incompleteResponse
+            }
+        }
+        return first
+    }
+
+    package static func parse(_ line: String) throws -> SSEEvent {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("data:") else { return .ignore }
         let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
         if payload == "[DONE]" { return .done }
 
-        guard let data = payload.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let first = choices.first
-        else {
-            return .ignore
-        }
+        guard !payload.isEmpty, let first = try firstChoice(in: Data(payload.utf8)) else { return .ignore }
 
         if let delta = first["delta"] as? [String: Any],
            let content = delta["content"] as? String {
@@ -824,9 +844,8 @@ public final class OpenAICompatiblePolisher: Sendable {
                 try Task.checkCancellation()
                 fullData.append(data)
             }
-            if let obj = try? JSONSerialization.jsonObject(with: fullData) as? [String: Any],
-               let choices = obj["choices"] as? [[String: Any]],
-               let message = choices.first?["message"] as? [String: Any],
+            if let first = try SSEChunkParser.firstChoice(in: fullData),
+               let message = first["message"] as? [String: Any],
                let content = message["content"] as? String {
                 collected = content
                 await tracker.append(content, forChunk: chunk.index)
@@ -853,14 +872,14 @@ public final class OpenAICompatiblePolisher: Sendable {
             try Task.checkCancellation()
             for line in buffer.append(data) {
                 try Task.checkCancellation()
-                switch SSEChunkParser.parse(line) {
+                switch try SSEChunkParser.parse(line) {
                 case .delta(let piece): await onDelta(piece)
                 case .done: return
                 case .ignore: continue
                 }
             }
         }
-        if let last = buffer.finish(), case .delta(let piece) = SSEChunkParser.parse(last) {
+        if let last = buffer.finish(), case .delta(let piece) = try SSEChunkParser.parse(last) {
             await onDelta(piece)
         }
     }

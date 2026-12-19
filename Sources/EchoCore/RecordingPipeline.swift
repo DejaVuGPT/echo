@@ -22,12 +22,16 @@ public struct PipelineCompletion: Sendable {
 
 private enum PipelineFailure: LocalizedError {
     case alreadyRecording
+    case polishDisabled
+    case polishSkipped
     case asrFailed(String)
     case history(Error)
 
     var errorDescription: String? {
         switch self {
         case .alreadyRecording: return "录音尚未结束"
+        case .polishDisabled: return "未启用润色功能"
+        case .polishSkipped: return "已跳过润色，未修改历史记录"
         case .asrFailed(let reason): return "\(reason)，录音已留底，可在历史菜单中打开"
         case .history(let error): return "历史写入失败，录音保留在录音目录：\(error.localizedDescription)"
         }
@@ -74,10 +78,10 @@ private final class ActiveWAV: @unchecked Sendable {
 
     var current: WAVWriter? { lock.withLock { writer } }
 
-    func open(_ url: URL) throws {
+    func open(_ url: URL, makeWriter: (URL) throws -> WAVWriter) throws {
         try lock.withLock {
             guard !terminating else { throw CancellationError() }
-            writer = try WAVWriter(url: url)
+            writer = try makeWriter(url)
         }
     }
 
@@ -105,6 +109,7 @@ public actor RecordingPipeline {
     private let onLog: (@Sendable (String) -> Void)?
 
     private let recordingsDirectory: URL
+    private let makeWriter: @Sendable (URL) throws -> WAVWriter
     private let asrFactory: ASRFactory
     private let polisherFactory: PolisherFactory
 
@@ -145,10 +150,12 @@ public actor RecordingPipeline {
         recordingsDirectory: URL? = nil,
         onLiveText: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
+        makeWriter: @escaping @Sendable (URL) throws -> WAVWriter = { try WAVWriter(url: $0) },
         asrFactory: @escaping ASRFactory,
         polisherFactory: @escaping PolisherFactory
     ) {
         self.recordingsDirectory = recordingsDirectory ?? historyStore.recordingsDir
+        self.makeWriter = makeWriter
         self.asrFactory = asrFactory
         self.polisherFactory = polisherFactory
         self.config = config
@@ -176,7 +183,7 @@ public actor RecordingPipeline {
         } catch {
             throw AudioError.ioFailed("无法准备录音留底目录：\(error.localizedDescription)")
         }
-        try activeWAV.open(pending.appendingPathComponent("\(currentEntryID).wav"))
+        try activeWAV.open(pending.appendingPathComponent("\(currentEntryID).wav"), makeWriter: makeWriter)
 
         let asr = asrFactory(config.asr, vocab.asrCorpusText(), onLiveText, onLog)
         asrClient = asr
@@ -277,6 +284,7 @@ public actor RecordingPipeline {
             id: currentEntryID, createdAt: startedAt ?? Date(), durationSeconds: writer.durationSeconds,
             activeApp: currentActiveApp, rawText: "", audioPath: audioPath
         )
+        entry.audioWarning = closeFailure?.localizedDescription
         let result: ASRResult
         do {
             result = try await withTaskCancellationHandler {
@@ -323,7 +331,7 @@ public actor RecordingPipeline {
                 reason = result.encounteredTransportError ? "识别连接异常" : "服务端未确认识别结束"
             }
             entry.status = .asrFailed
-            entry.errorMessage = closeFailure?.localizedDescription ?? reason
+            entry.errorMessage = entry.audioWarning ?? reason
             try persist(entry)
             if let closeFailure { throw closeFailure }
             throw PipelineFailure.asrFailed(reason)
@@ -335,7 +343,7 @@ public actor RecordingPipeline {
             let reason = lostBytes > 0 ? "丢失 \(lostBytes) 字节音频" : "连接异常或结束未确认"
             entry.asrWarning = "\(reason)，转写可能不完整，已保留录音"
         }
-        entry.errorMessage = closeFailure?.localizedDescription ?? entry.asrWarning
+        entry.errorMessage = entry.audioWarning ?? entry.asrWarning
         let rawSavedEntry = try persist(entry)
         onStage?(.rawSaved(entry: rawSavedEntry))
         if let closeFailure { throw closeFailure }
@@ -365,7 +373,7 @@ public actor RecordingPipeline {
         }
 
         try Task.checkCancellation()
-        entry.polishedText = polished.text
+        entry.polishedText = polished.skipped ? nil : polished.text
         entry.polishLatencyMs = polished.skipped ? nil : polished.latencyMs
         entry.status = .completed
         entry = try persist(entry, replacing: rawSavedEntry)
@@ -404,6 +412,11 @@ public actor RecordingPipeline {
         onProgress: (@Sendable (PolishProgress) -> Void)? = nil,
         polisherFactory: PolisherFactory
     ) async throws -> HistoryEntry {
+        try Task.checkCancellation()
+        guard config.llm.enabled else { throw PipelineFailure.polishDisabled }
+        guard entry.status != .asrFailed, !entry.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PipelineFailure.polishSkipped
+        }
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         let recentHistory = RecentHistoryContext.build(
             rawTranscript: entry.rawText,
@@ -412,7 +425,9 @@ public actor RecordingPipeline {
             now: entry.createdAt,
             excludeEntryID: entry.id
         )
-        let polish = polisherFactory(config.llm, vocab)
+        var llm = config.llm
+        llm.minCharsToPolish = 0 // The short-utterance threshold only applies to automatic polishing.
+        let polish = polisherFactory(llm, vocab)
         var updated = entry
         let result: PolishResult
         do {
@@ -428,11 +443,13 @@ public actor RecordingPipeline {
             }
             throw error
         }
-        if result.skipped && entry.hasPolishedText { return entry }
+        guard !result.skipped, !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PipelineFailure.polishSkipped
+        }
         updated.polishedText = result.text
         updated.polishLatencyMs = result.latencyMs
         updated.status = .completed
-        updated.errorMessage = entry.asrWarning
+        updated.errorMessage = entry.audioWarning ?? entry.asrWarning
         return try historyStore.commit(updated, replacing: entry)
     }
 }

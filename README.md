@@ -19,7 +19,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 - 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再润色；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）、长稿自动分段并发润色；录音与润色过程中随时按 `Esc` 取消。
 - 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
 - 模型与配置完全可控：自带 API Key 直连阿里云百炼实时 ASR 与任意 OpenAI 兼容 LLM（Ollama Cloud、DeepSeek 官网、百炼等），快捷键、录音静音、留底数量均可自定义。
-- 隐私留在本地：不抓取屏幕或编辑器正文，不读取剪贴板历史，不收集任何账号或遥测数据；配置、历史与录音全部保存在 `~/.config/echo/`（目录权限 `0700`，文件权限 `0600`）。
+- 本地存储与隐私：不抓取屏幕或编辑器正文，不读取剪贴板历史，不收集任何账号或遥测数据；配置、历史与录音全部保存在 `~/.config/echo/`（目录权限 `0700`，文件权限 `0600`）。
 
 ## 系统要求
 
@@ -182,7 +182,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `asr.endpoint` | 百炼 `qwen3-asr-flash-realtime` | 实时语音识别 WebSocket 地址 |
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
 | `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
-| `llm.minCharsToPolish` | `4` | 短于该字数的口述跳过润色，直接上屏 |
+| `llm.minCharsToPolish` | `4` | 短于该字数的口述跳过自动润色；启用润色时，菜单「重新润色并复制」不受此限制 |
 | `llm.chunkPolishThresholdChars` | `1200` | 原文超过该字数时自动按句边界分段并发润色 |
 | `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
 | `hotkey.key` / `hotkey.modifiers` | `"e"` / `["option"]` | 全局快捷键配置，详见下文 |
@@ -227,15 +227,17 @@ Swfit -> Swift
 
 ### 数据目录与隐私留底
 
+音频会发送给你配置的 ASR 服务。开启润色时，Echo 会将转写原文和词表提示发送给配置的 LLM，还可能随请求发送前台应用名和当前前台窗口标题。对于不超过 120 字的短句，还可能附带同一应用近 3 分钟内已完成润色且无告警的上文（最多 2 条、合计 200 字）。取消整理、处理失败或跳过润色的记录不会作为上文发送。
+
 默认目录为 `~/.config/echo/`（可通过环境变量 `ECHO_CONFIG_DIR` 切换隔离目录）：
 
 - `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
 - `~/.config/echo/vocab.txt`：个人词表与误听纠错映射
 - `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿）；菜单栏下拉列表固定只展示最新 20 条（超过 20 条时显示 `最近记录（20 / 总数）`），避免下拉菜单过长或卡顿
-- `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别或润色失败、原文待整理及存在识别告警的录音都会留在这里，不受普通录音配额清理影响
+- `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别或润色失败、原文待整理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
 
-若识别异常且无转写文本，可在菜单栏「最近记录」中的 `[识别失败]` 条目里点击「在访达中显示录音文件」找回原音频；若历史写入失败或意外退出尚未落盘，可直接到 `recordings/pending/` 目录查找 WAV。
+出现 `[录音文件异常]` 时，即使重新润色成功，录音也会继续留在 `pending/`。若识别异常且无转写文本，可在菜单栏「最近记录」中的 `[识别失败]` 条目里点击「在访达中显示录音文件」找回原音频；若历史写入失败或意外退出尚未落盘，可直接到 `recordings/pending/` 目录查找 WAV。
 
 ## 命令行工具（`echo-cli`）与开发验证
 
@@ -266,6 +268,8 @@ swift run echo-cli history --all    # 查看全部本地历史
 ```
 
 `replay` 默认使用独立临时历史与录音目录，结束后自动清理；只有显式传入 `--save-history` 才写入目标配置目录。
+
+使用 `scripts/benchmark-samples.py <样本目录> --config <配置文件>` 联网评测时，脚本不复制配置中的 `apiKey` 或 `apiKeyEnv`。标准 HTTPS 端点 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com` 分别使用 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。自定义润色端点必须另传 `--llm-api-key-env <环境变量名>`，不要传密钥本身。
 
 ### 离线测试、覆盖率门禁与打包
 

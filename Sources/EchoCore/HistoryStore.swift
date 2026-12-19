@@ -21,6 +21,12 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public var errorMessage: String?
     /// Persists independently of polish success, including after retries.
     public var asrWarning: String?
+    public var audioWarning: String?
+
+    // A clean pass-through can enter the WAV quota without having a polished draft.
+    var isCleanCompletion: Bool {
+        status == .completed && asrWarning == nil && audioWarning == nil && errorMessage == nil
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -56,7 +62,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     func matchesSnapshot(_ other: HistoryEntry) -> Bool {
         rawText == other.rawText && polishedText == other.polishedText && status == other.status &&
         activeApp == other.activeApp && audioPath == other.audioPath && asrWarning == other.asrWarning &&
-        errorMessage == other.errorMessage && polishLatencyMs == other.polishLatencyMs &&
+        audioWarning == other.audioWarning && errorMessage == other.errorMessage &&
+        polishLatencyMs == other.polishLatencyMs &&
         asrLatencyMs == other.asrLatencyMs && durationSeconds == other.durationSeconds
     }
 
@@ -170,6 +177,11 @@ public final class HistoryStore: @unchecked Sendable {
                 entries = disk
                 return current
             }
+            // A successful retry may race a pass-through that already moved the WAV.
+            // Text updates must not undo that move or clear persisted recording warnings.
+            if stale && writesSuccess { entry.audioPath = current.audioPath }
+            entry.audioWarning = current.audioWarning ?? entry.audioWarning
+            entry.asrWarning = current.asrWarning ?? entry.asrWarning
             disk.remove(at: index)
         } else if original != nil {
             // First polish and retries are updates only. Do not promote audio for an evicted draft.
@@ -201,7 +213,7 @@ public final class HistoryStore: @unchecked Sendable {
     private var promotionMarker: URL { pendingDir.appendingPathComponent(".promoting") }
 
     private func promoteIfCleanLocked(_ entry: inout HistoryEntry) throws -> URL? {
-        guard entry.status == .completed, entry.asrWarning == nil, let path = entry.audioPath,
+        guard entry.isCleanCompletion, let path = entry.audioPath,
               !entry.id.isEmpty, !entry.id.contains("/"), !entry.id.contains("\0") else { return nil }
         let name = entry.id + ".wav"
         let source = pendingDir.appendingPathComponent(name)
@@ -228,7 +240,7 @@ public final class HistoryStore: @unchecked Sendable {
         let source = pendingDir.appendingPathComponent(id + ".wav")
         let target = recordingsDir.appendingPathComponent(id + ".wav")
         let committed = disk.contains {
-            $0.id == id && $0.status == .completed && $0.asrWarning == nil && $0.audioPath == target.path
+            $0.id == id && $0.isCleanCompletion && $0.audioPath == target.path
         }
         if !committed && !FileManager.default.fileExists(atPath: source.path) {
             guard renamex_np(target.path, source.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
@@ -246,7 +258,13 @@ public final class HistoryStore: @unchecked Sendable {
         catch CocoaError.fileReadNoSuchFile { return [] }
         // Decode per line: a damaged record (even invalid UTF-8) must not hide its neighbours.
         return data.split(separator: 0x0A).compactMap { line in
-            try? decoder.decode(HistoryEntry.self, from: Data(line))
+            guard var entry = try? decoder.decode(HistoryEntry.self, from: Data(line)) else { return nil }
+            // Older raw drafts stored WAV close failures only in errorMessage.
+            if entry.status == .rawSaved, entry.audioWarning == nil,
+               let error = entry.errorMessage, error != entry.asrWarning {
+                entry.audioWarning = error
+            }
+            return entry
         }.sorted { $0.createdAt > $1.createdAt }
     }
 
@@ -280,7 +298,7 @@ public final class HistoryStore: @unchecked Sendable {
         ) else { return }
 
         var protected = activeAudioPaths
-        for entry in entries where entry.status != .completed || entry.asrWarning != nil {
+        for entry in entries where !entry.isCleanCompletion {
             if let path = entry.audioPath { protected.insert(path) }
         }
         // Directory enumeration on macOS can return /private/var/... for /var/... inputs.

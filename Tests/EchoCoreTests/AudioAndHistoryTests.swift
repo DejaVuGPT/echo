@@ -260,6 +260,32 @@ extension TestRunner {
             try expect(!FileManager.default.fileExists(atPath: marker.path), "promotion journal left active")
         }
 
+        await runTest("historyProtectsLegacyWAVWarningsAndInterruptedPromotion") {
+            let dir = root.appendingPathComponent("audio-warning")
+            let pending = dir.appendingPathComponent("pending")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+            let store = HistoryStore(fileURL: file, recordingsDir: dir, keepRecordings: 0)
+            let old = HistoryEntry(rawText: "旧原文", errorMessage: "录音文件读写失败：回写失败")
+            try store.upsert(old)
+            let reopened = HistoryStore(fileURL: file, recordingsDir: dir, keepRecordings: 0)
+            try expect(reopened.recent().first?.audioWarning == old.errorMessage, "lost legacy close failure")
+
+            let id = UUID().uuidString
+            let wav = dir.appendingPathComponent(id + ".wav")
+            let bytes = Data([9, 8])
+            try bytes.write(to: wav)
+            var warned = HistoryEntry(id: id, rawText: "原文", polishedText: "整理稿",
+                                      audioPath: wav.path, status: .completed)
+            warned.audioWarning = "写入失败"
+            try reopened.upsert(warned)
+            try expect(try Data(contentsOf: wav) == bytes, "pruned warned top-level WAV")
+            try Data(id.utf8).write(to: pending.appendingPathComponent(".promoting"))
+            try reopened.upsert(HistoryEntry(rawText: "触发恢复"))
+            try expect(try Data(contentsOf: pending.appendingPathComponent(id + ".wav")) == bytes,
+                       "recovery accepted a warned WAV as a committed promotion")
+        }
+
         await runTest("historyPromotionDoesNotOverwriteExistingAudio") {
             let dir = root.appendingPathComponent("collision")
             let pending = dir.appendingPathComponent("pending")

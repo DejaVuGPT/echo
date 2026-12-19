@@ -110,7 +110,7 @@ private struct RecordingFixture: Sendable {
 
     func verifyAudio(_ entry: HistoryEntry) throws {
         guard let path = entry.audioPath else { throw TestFailure(description: "missing WAV path") }
-        if entry.status != .completed || entry.asrWarning != nil {
+        if entry.status != .completed || entry.asrWarning != nil || entry.audioWarning != nil {
             try expect(path == pending.appendingPathComponent(entry.id + ".wav").path, "draft outside pending")
         }
         try expect(try AudioFormat.readPCM16(from: URL(fileURLWithPath: path)) == pcm, "lost recorded audio")
@@ -279,6 +279,36 @@ extension TestRunner {
                 try f.store.upsert(HistoryEntry(rawText: "next"))
                 try f.verifyAudio(saved)
             }
+        }
+
+        await runTest("pipelineWAVCloseFailureSurvivesRetryAndZeroRetention") {
+            let f = try RecordingFixture(root)
+            let pipe = RecordingPipeline(
+                config: f.config, historyStore: f.store,
+                makeWriter: { url in
+                    // A read-only handle cannot rewrite the WAV header on close.
+                    try Data([1, 2]).write(to: url)
+                    return try WAVWriter(url: url, handle: FileHandle(forReadingFrom: url))
+                },
+                asrFactory: { _, _, _, _ in TestASR() },
+                polisherFactory: { _, _ in { _, _, _, _ in throw TestFailure(description: "polished damaged audio") } }
+            )
+            try await pipe.start(activeApp: "Echo")
+            let failure = try await expectedFailure { try await pipe.finishAndPolish() }
+            let draft = try f.diskEntry()
+            try expect(failure is AudioError && draft.status == .rawSaved && draft.rawText == "离线",
+                       "close failure hid ASR draft or was not reported")
+            try expect(draft.audioWarning == failure.localizedDescription, "close failure not persisted")
+            let wav = f.pending.appendingPathComponent(draft.id + ".wav")
+            let updated = try await f.pipeline().retryPolish(entry: draft)
+            let disk = try f.diskEntry()
+            try expect(updated.status == .completed && disk.polishedText == "离线。", "retry failed")
+            try expect(disk.audioWarning == draft.audioWarning && disk.errorMessage == draft.audioWarning,
+                       "retry erased WAV warning")
+            try expect(disk.audioPath == wav.path, "damaged WAV promoted")
+            let reopened = HistoryStore(fileURL: f.file, recordingsDir: f.recordings, limit: 1, keepRecordings: 0)
+            try reopened.upsert(HistoryEntry(rawText: "下一条"))
+            try expect(try Data(contentsOf: wav) == Data([1, 2]), "zero retention pruned damaged WAV")
         }
 
         await runTest("pipelineRawSavedOnDiskBeforePolishAndLateCancellation") {
@@ -565,20 +595,112 @@ extension TestRunner {
             try await f.record(pipe)
             let result = try await pipe.finishAndPolish(skipPolish: true)
             try expect(result?.textToOutput == "离线" && result?.entry.status == .completed, "skip failed")
+            let disk = try f.diskEntry()
+            try expect(disk.polishedText == nil && disk.polishLatencyMs == nil && disk.preferredText == "离线",
+                       "skipped text became a polished draft")
             try expect(try f.wavs().isEmpty, "completed audio ignored zero retention")
         }
 
         await runTest("retrySkippedPreservesExistingSuccess") {
-            for llm in [LLMConfig(enabled: false), LLMConfig(minCharsToPolish: 100)] {
-                var f = try RecordingFixture(root)
-                f.config.llm = llm
-                let original = HistoryEntry(rawText: "口述原文测试", polishedText: "原有成功稿", polishLatencyMs: 120, status: .completed)
-                try f.store.upsert(original)
-                let before = try Data(contentsOf: f.file)
-                let returned = try await RecordingPipeline.retryPolish(entry: original, config: f.config, historyStore: f.store)
-                try expect(returned == original && returned.status == .completed, "skipped retry returned raw instead of success")
-                try expect(try Data(contentsOf: f.file) == before, "skipped retry rewrote history")
+            for status in [HistoryStatus.completed, .rawSaved, .polishFailed] {
+                for enabled in [false, true] {
+                    var f = try RecordingFixture(root)
+                    f.config.llm.enabled = enabled
+                    let id = UUID().uuidString
+                    let wav = f.pending.appendingPathComponent(id + ".wav")
+                    let writer = try WAVWriter(url: wav)
+                    writer.append(f.pcm)
+                    try writer.close()
+                    let original = HistoryEntry(id: id, rawText: "口述原文测试",
+                                                polishedText: status == .completed ? "原有成功稿" : nil,
+                                                audioPath: status == .completed ? nil : wav.path, status: status)
+                    try f.store.upsert(original)
+                    let before = try Data(contentsOf: f.file)
+                    let called = Flag()
+                    let pipe = f.pipeline { raw, _, _, _ in
+                        called.set()
+                        return PolishResult(text: raw, latencyMs: 0, skipped: true)
+                    }
+                    let error = try await expectedFailure { try await pipe.retryPolish(entry: original) }
+                    try expect(called.isSet == enabled, "disabled retry reached polisher")
+                    try expect(error.localizedDescription.contains(enabled ? "跳过" : "未启用"), "missing retry hint")
+                    try expect(try Data(contentsOf: f.file) == before, "skipped retry rewrote history")
+                    if status != .completed { try f.verifyAudio(original) }
+                }
             }
+        }
+
+        await runTest("retryWithoutUsableSourceDoesNotModifyHistory") {
+            let f = try RecordingFixture(root)
+            let called = Flag()
+            let pipe = f.pipeline { _, _, _, _ in
+                called.set()
+                return PolishResult(text: "意外调用", latencyMs: 1)
+            }
+            for entry in [HistoryEntry(rawText: " \n"), HistoryEntry(rawText: "失败", status: .asrFailed)] {
+                try f.store.upsert(entry)
+                let before = try Data(contentsOf: f.file)
+                let error = try await expectedFailure { try await pipe.retryPolish(entry: entry) }
+                try expect(!called.isSet && error.localizedDescription.contains("跳过"), "retried invalid source")
+                try expect(try Data(contentsOf: f.file) == before, "invalid source changed history")
+            }
+        }
+
+        await runTest("manualRetryBypassesAutomaticThresholdAndRejectsPartialOutput") {
+            var f = try RecordingFixture(root, keep: 1)
+            f.config.llm.minCharsToPolish = 100
+            f.config.llm.apiKey = "fixture"
+            let factory: PolisherFactory = { config, vocab in
+                let http = FixedHTTP(body: #"{"choices":[{"message":{"content":"真正整理稿"},"finish_reason":"stop"}]}"#)
+                let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: http)
+                return { raw, app, history, progress in
+                    try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history, onProgress: progress)
+                }
+            }
+            let pipe = RecordingPipeline(config: f.config, historyStore: f.store,
+                                         asrFactory: { _, _, _, _ in TestASR() }, polisherFactory: factory)
+            try await f.record(pipe)
+            _ = try await pipe.finishAndPolish()
+            let skipped = try f.diskEntry()
+            try expect(skipped.status == .completed && skipped.polishedText == nil && skipped.preferredText == "离线",
+                       "automatic threshold ignored")
+            try f.verifyAudio(skipped)
+            let retry = try await pipe.retryPolish(entry: skipped)
+            try expect(retry.polishedText == "真正整理稿" && retry.polishLatencyMs != nil, "manual retry skipped short text")
+
+            let http = FixedHTTP(contentType: "text/event-stream", body: """
+                data: {"choices":[{"delta":{"content":"半稿"}}]}
+                data: {"choices":[{"finish_reason":"length"}]}
+                """)
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture", minCharsToPolish: 0),
+                                                   vocab: Vocab(), transport: http)
+            let failing = f.pipeline { raw, _, _, _ in try await polisher.polish(rawTranscript: raw) }
+            try await f.record(failing)
+            let result = try await failing.finishAndPolish()
+            try expect(result?.usedRawFallback == true && result?.textToOutput == "离线", "partial output escaped")
+            guard let failed = result?.entry else { throw TestFailure(description: "missing fallback entry") }
+            try expect(failed.status == .polishFailed && failed.polishedText == nil, "half draft persisted")
+            try f.verifyAudio(failed)
+            let recovered = try await pipe.retryPolish(entry: failed)
+            try expect(recovered.polishedText == "真正整理稿" && recovered.status == .completed,
+                       "manual retry of failed short text did not invoke LLM")
+        }
+
+        await runTest("retryFromRawSnapshotRacingPassThroughKeepsPromotedPath") {
+            let f = try RecordingFixture(root, keep: 1)
+            let failed = f.pipeline { _, _, _, _ in throw CancellationError() }
+            try await f.record(failed)
+            _ = try await expectedFailure { try await failed.finishAndPolish() }
+            let draft = try f.diskEntry()
+            var skipped = draft
+            skipped.status = .completed
+            try f.store.upsert(skipped)
+            let retry = try await f.pipeline().retryPolish(entry: draft)
+            try expect(retry.polishedText == "离线。" && retry.audioPath == f.recordings.appendingPathComponent(draft.id + ".wav").path,
+                       "stale retry lost the promoted WAV")
+            try f.verifyAudio(retry)
+            try f.store.upsert(skipped)
+            try expect(try f.diskEntry().polishedText == retry.polishedText, "pass-through replaced successful retry")
         }
 
         await runTest("retryLateFailureCancellationOrSuccessCannotReplaceNewerResult") {

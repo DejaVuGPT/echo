@@ -13,7 +13,7 @@ private struct TestTransport: LLMHTTPTransport {
     }
 }
 
-private struct FixedHTTP: LLMHTTPTransport {
+struct FixedHTTP: LLMHTTPTransport {
     var status = 200
     var contentType = "application/json"
     var body = ""
@@ -265,7 +265,7 @@ extension TestRunner {
                 createdAt: now,
                 durationSeconds: 5,
                 activeApp: "Cursor - echo",
-                rawText: "隔壁泰山已经改完了吗"
+                rawText: "隔壁泰山已经改完了吗", polishedText: "自身", status: .completed
             )
             let prevSameApp = HistoryEntry(
                 id: "prev1",
@@ -273,7 +273,7 @@ extension TestRunner {
                 durationSeconds: 10,
                 activeApp: "Cursor - old-tab",
                 rawText: "原文1",
-                polishedText: "可以把隔壁 session 的思考改成 none。"
+                polishedText: "可以把隔壁 session 的思考改成 none。", status: .completed
             )
             let prevLongFinishedRecently = HistoryEntry(
                 id: "prev2",
@@ -281,7 +281,7 @@ extension TestRunner {
                 durationSeconds: 180, // finished 70s ago -> still within 180s window
                 activeApp: "Cursor - echo",
                 rawText: "原文2",
-                polishedText: "前面是一段很长的讨论，核心结论是继续用 Ollama Cloud。"
+                polishedText: "前面是一段很长的讨论，核心结论是继续用 Ollama Cloud。", status: .completed
             )
             let prevOtherApp = HistoryEntry(
                 id: "other",
@@ -289,7 +289,7 @@ extension TestRunner {
                 durationSeconds: 5,
                 activeApp: "WeChat - 家人群",
                 rawText: "晚上吃什么",
-                polishedText: "晚上吃什么？"
+                polishedText: "晚上吃什么？", status: .completed
             )
             let staleSameApp = HistoryEntry(
                 id: "stale",
@@ -297,7 +297,7 @@ extension TestRunner {
                 durationSeconds: 10,
                 activeApp: "Cursor - echo",
                 rawText: "旧记录",
-                polishedText: "十分钟前的旧记录。"
+                polishedText: "十分钟前的旧记录。", status: .completed
             )
 
             let entries = [currentSelf, prevOtherApp, prevSameApp, prevLongFinishedRecently, staleSameApp]
@@ -310,7 +310,7 @@ extension TestRunner {
                 now: now,
                 excludeEntryID: "curr"
             )
-            try expect(ctx != nil, "expected recent history context for short same-app utterance")
+            try expect(ctx != nil && ctx?.contains("自身") == false, "expected prior context only")
             try expect(ctx?.contains("Ollama Cloud") == true, "should include recently finished long monologue")
             try expect(ctx?.contains("隔壁 session 的思考改成 none") == true, "should include latest same-app entry")
             try expect(ctx?.contains("晚上吃什么") == false, "should never leak other-app history")
@@ -345,6 +345,38 @@ extension TestRunner {
             )
             try expect(usr.contains("<recent_history>"), "userPrompt should wrap recent history in fence")
             try expect(usr.contains("绝对不要重复输出 <recent_history> 中的任何文字"), "missing non-duplication guardrail")
+        }
+
+        await runTest("recentHistoryRequiresCleanCompletedPolish") {
+            let now = Date()
+            let good = HistoryEntry(createdAt: now, activeApp: "Echo", rawText: "原文",
+                                    polishedText: "上文", polishLatencyMs: 1, status: .completed)
+            var excluded: [HistoryEntry] = []
+            for status in [HistoryStatus.rawSaved, .polishFailed, .asrFailed] {
+                var entry = good
+                entry.status = status
+                excluded.append(entry)
+            }
+            for field in [\HistoryEntry.asrWarning, \.audioWarning, \.errorMessage] {
+                var entry = good
+                entry[keyPath: field] = "告警"
+                excluded.append(entry)
+            }
+            var skipped = good
+            skipped.polishedText = nil
+            excluded.append(skipped)
+            skipped.polishedText = skipped.rawText
+            for latency in [nil, 0] as [Int?] {
+                skipped.polishLatencyMs = latency
+                excluded.append(skipped)
+            }
+            var unchanged = good
+            unchanged.polishedText = unchanged.rawText
+            let context = RecentHistoryContext.build(
+                rawTranscript: "继续", activeApp: "Echo", entries: excluded + [good, unchanged],
+                now: now, maxItems: 20
+            )
+            try expect(context == "原文\n上文", "unpolished or warned content leaked into recent history")
         }
 
         await runTest("sseLineBufferSplitUTF8CRLFAndFinalLine") {
@@ -442,6 +474,74 @@ extension TestRunner {
                 } catch PolishError.emptyResponse {
                     try expect(!PolishError.emptyResponse.localizedDescription.isEmpty, "missing empty response hint")
                 }
+            }
+        }
+
+        await runTest("polishAcceptsEmptyFinishReasonOnStreamingDelta") {
+            let http = FixedHTTP(contentType: "text/event-stream", body: """
+                data: {"choices":[{"delta":{"content":"前半"},"finish_reason":""}]}
+                data: {"choices":[{"delta":{"content":"后半"},"finish_reason":"stop"}]}
+                data: [DONE]
+                """)
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(), transport: http)
+            let result = try await polisher.polish(rawTranscript: "离线测试原文")
+            try expect(result.text == "前半后半" && !result.skipped, "empty finish reason interrupted stream")
+        }
+
+        await runTest("polishRejectsInBandErrorsAndAbnormalFinishReasons") {
+            for (line, expected) in [
+                (#"data: {"error":{"code":"insufficient_quota"}}"#, "服务额度不足"),
+                (#"data: {"error":{"type":"invalid_request_error"}}"#, "请求无效")
+            ] {
+                do {
+                    _ = try SSEChunkParser.parse(line)
+                    throw TestFailure(description: "ignored provider error")
+                } catch PolishError.serviceError(let summary) {
+                    try expect(summary == expected, "missing safe provider hint")
+                }
+            }
+            let partial = #"data: {"choices":[{"delta":{"content":"半稿"},"finish_reason":null}]}"# + "\n"
+            let error = #"{"error":{"code":"rate_limit_exceeded","message":"私密内容 fixture-value"},"choices":[{"message":{"content":"半稿"}}]}"#
+            let unknown = #"{"error":{"type":"私密内容","code":"fixture-value","message":"私密内容"}}"#
+            let nonString = #"{"choices":[{"message":{"content":"半稿"},"finish_reason":0}]}"#
+            var payloads = [error, unknown, nonString]
+            for reason in ["length", "content_filter", "tool_calls", "私密内容"] {
+                payloads.append(#"{"choices":[{"message":{"content":"半稿"},"finish_reason":"\#(reason)"}]}"#)
+            }
+            for payload in payloads {
+                for http in [
+                    FixedHTTP(body: payload),
+                    FixedHTTP(contentType: "text/event-stream", body: partial + "data: " + payload),
+                    FixedHTTP(contentType: "text/event-stream", body: partial + "data: " + payload + "\ndata: [DONE]\n")
+                ] {
+                    let log = ProgressLog()
+                    let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture-value"),
+                                                           vocab: Vocab(), transport: http)
+                    do {
+                        _ = try await polisher.polish(rawTranscript: "离线测试原文") { log.append($0) }
+                        throw TestFailure(description: "accepted incomplete response")
+                    } catch let failure as PolishError {
+                        switch failure {
+                        case .serviceError(let summary):
+                            try expect(payload == error || payload == unknown, "wrong service error")
+                            if payload == error { try expect(summary.contains("频率"), "lost safe diagnostic") }
+                        case .incompleteResponse:
+                            try expect(payload.contains("finish_reason"), "wrong truncation error")
+                        default: throw TestFailure(description: "response failure not identified")
+                        }
+                        for secret in ["私密内容", "fixture-value", "半稿"] {
+                            try expect(!failure.localizedDescription.contains(secret), "response error leaked content")
+                        }
+                        try expect(log.snapshots.last?.completedChunks == 0, "published partial completion")
+                    }
+                }
+            }
+            let stop = #"{"error":null,"choices":[{"message":{"content":"完整"},"finish_reason":"stop"}]}"#
+            for http in [FixedHTTP(body: stop), FixedHTTP(contentType: "text/event-stream", body: "data: " + stop + "\n")] {
+                let result = try await OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"),
+                                                               vocab: Vocab(), transport: http)
+                    .polish(rawTranscript: "离线测试原文")
+                try expect(result.text == "完整", "normal stop rejected")
             }
         }
 
@@ -550,7 +650,8 @@ extension TestRunner {
         await runTest("recentHistoryClockSkewEmptyEntriesAndBudget") {
             let now = Date(timeIntervalSince1970: 1_700_000_000)
             func entry(_ offset: TimeInterval, _ text: String) -> HistoryEntry {
-                HistoryEntry(createdAt: now.addingTimeInterval(offset), activeApp: "Echo", rawText: text)
+                HistoryEntry(createdAt: now.addingTimeInterval(offset), activeApp: "Echo", rawText: "原文",
+                             polishedText: text, status: .completed)
             }
             let recent = RecentHistoryContext.build(
                 rawTranscript: "继续", activeApp: "echo - Window",

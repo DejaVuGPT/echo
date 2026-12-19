@@ -613,7 +613,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .polishFailed: badge = "[未润色] "
                 default: badge = entry.asrWarning == nil ? "" : "[转写可能不完整] "
                 }
-                let title = "\(fmt.string(from: entry.createdAt)) \(badge)\(entry.preview)"
+                let audioBadge = entry.audioWarning == nil ? "" : "[录音文件异常] "
+                let title = "\(fmt.string(from: entry.createdAt)) \(audioBadge)\(badge)\(entry.preview)"
                 let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 let rowSub = NSMenu()
                 rowSub.autoenablesItems = false
@@ -634,7 +635,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let item = NSMenuItem(title: label, action: action, keyEquivalent: "")
                         item.target = self
                         item.representedObject = entry
-                        if action == #selector(retryPolishEntry(_:)) { item.isEnabled = activeSession == nil }
+                        if action == #selector(retryPolishEntry(_:)) {
+                            item.isEnabled = activeSession == nil && config.llm.enabled
+                        }
                         rowSub.addItem(item)
                     }
                 }
@@ -669,6 +672,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func retryPolishEntry(_ sender: NSMenuItem) {
         guard case .idle = state, let entry = sender.representedObject as? HistoryEntry,
               entry.status != .asrFailed, configurationReady() else { return }
+        guard config.llm.enabled else {
+            overlay.showToast("未启用润色功能", isError: true, duration: 2.5)
+            return
+        }
         let id = UUID()
         let pipe = RecordingPipeline(config: config, historyStore: historyStore)
         let session = ActiveSession(id: id, pipeline: pipe)

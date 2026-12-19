@@ -22,6 +22,21 @@ package enum ErrorSanitizer {
 
     private static let fallback = "上游服务未提供可显示的错误摘要"
 
+    // In-band errors can echo the entire prompt, including window titles and history.
+    // Keep only known diagnostic labels, never arbitrary messages or provider-specific codes.
+    static func llmErrorSummary(_ error: Any) -> String {
+        let fields = error as? [String: Any]
+        for key in ["code", "type"] {
+            switch fields?[key] as? String {
+            case "rate_limit_exceeded": return "请求频率超限"
+            case "insufficient_quota": return "服务额度不足"
+            case "invalid_request_error": return "请求无效"
+            default: continue
+            }
+        }
+        return fallback
+    }
+
     static func httpSummary(_ body: String, apiKey: String = "", transcript: String = "") -> String {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let summary: String

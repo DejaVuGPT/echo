@@ -1,6 +1,6 @@
 """Offline benchmark checks. No Swift build, service, real samples or user config required."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -62,6 +62,64 @@ class BenchmarkTests(unittest.TestCase):
                 bench.resolve_sample(samples.resolve(), {"name": "link.ogg"})
             self.assertEqual(bench.resolve_sample(samples.resolve(), {"name": "", "id": "fallback"}),
                              (samples / "fallback.pcm").resolve())
+
+    def test_snapshot_matches_exact_llm_provider_without_copying_credentials(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.json"
+            for url, expected in [
+                ("https://ollama.com/v1", "OLLAMA_API_KEY"),
+                ("https://API.DeepSeek.com:443/v1", "DEEPSEEK_API_KEY"),
+                ("https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
+            ]:
+                with self.subTest(expected=expected):
+                    config.write_text(json.dumps({
+                        "asr": {"apiKey": "unused", "apiKeyEnv": "OTHER"},
+                        "llm": {"baseUrl": url, "apiKey": "unused", "apiKeyEnv": "OTHER"},
+                    }))
+                    params = json.loads(bench.snapshot(config)[0])
+                    self.assertEqual(params["asr"], {"apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY"})
+                    self.assertEqual(params["llm"], {"baseUrl": url, "apiKey": "", "apiKeyEnv": expected})
+
+    def test_custom_endpoints_require_explicit_environment_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.json"
+            for url in ["https://ollama.com.example.org/v1", "https://other.invalid/api.deepseek.com",
+                        "http://ollama.com/v1", "https://dashscope.aliyuncs.com:8443/v1", "http://localhost:11434/v1"]:
+                config.write_text(json.dumps({"llm": {"baseUrl": url, "apiKeyEnv": "OTHER", "apiKey": "unused"}}))
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(ValueError, "--llm-api-key-env"):
+                        bench.snapshot(config)
+                    params = json.loads(bench.snapshot(config, "CUSTOM_KEY")[0])
+                    self.assertEqual(params["llm"], {"baseUrl": url, "apiKey": "", "apiKeyEnv": "CUSTOM_KEY"})
+            for invalid in ["", "1BAD", "not-a-name", "BAD=VALUE"]:
+                with self.assertRaisesRegex(ValueError, "--llm-api-key-env"):
+                    bench.snapshot(config, invalid)
+            for url in ["https://user:pass@ollama.com/v1", "https://other.invalid/v1?token=private"]:
+                config.write_text(json.dumps({"llm": {"baseUrl": url}}))
+                with self.assertRaisesRegex(ValueError, "credential-free"):
+                    bench.snapshot(config, "CUSTOM_KEY")
+
+    def test_custom_endpoint_cli_rejects_before_build_and_passes_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "a.pcm").write_bytes(bytes(16))
+            config = base / "config.json"
+            config.write_text(json.dumps({"llm": {"baseUrl": "https://custom.invalid/v1", "apiKey": "unused"}}))
+            argv = [str(SCRIPT), str(base), "--config", str(config), "--output", str(base / "report.md")]
+            errors = io.StringIO()
+            with patch.object(sys, "argv", argv), patch.object(bench, "build_cli") as build, \
+                 patch.object(bench, "replay", return_value=("成功", {})) as replay, \
+                 redirect_stderr(errors), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    bench.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("--llm-api-key-env", errors.getvalue())
+                self.assertNotIn("custom.invalid", errors.getvalue())
+                build.assert_not_called()
+                replay.assert_not_called()
+                argv.extend(["--llm-api-key-env", "CUSTOM_KEY"])
+                self.assertEqual(bench.main(), 0)
+                self.assertEqual(json.loads(replay.call_args.args[3])["llm"]["apiKeyEnv"], "CUSTOM_KEY")
 
     def test_snapshot_and_isolated_replays(self):
         with tempfile.TemporaryDirectory() as temp:
