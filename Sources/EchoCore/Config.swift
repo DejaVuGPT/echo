@@ -265,6 +265,10 @@ public enum EchoPaths {
         configDirectory.appendingPathComponent("vocab.txt", isDirectory: false)
     }
 
+    public static var latencyLogURL: URL {
+        configDirectory.appendingPathComponent("latency.log", isDirectory: false)
+    }
+
     public static var historyDirectory: URL {
         configDirectory.appendingPathComponent("history", isDirectory: true)
     }

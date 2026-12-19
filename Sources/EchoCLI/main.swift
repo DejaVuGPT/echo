@@ -237,9 +237,11 @@ struct EchoCLI {
         }
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm:ss"
+        func latency(_ ms: Int?) -> String { ms.map { "\($0)ms" } ?? "-" }
         for (idx, item) in items.enumerated() {
             let summary = [item.historyBadges, item.preview].filter { !$0.isEmpty }.joined(separator: " ")
-            print("[\(idx + 1)] \(fmt.string(from: item.createdAt)) (\(String(format: "%.1fs", item.durationSeconds)), \(item.status.rawValue)) \(summary)")
+            let timing = "ASR收尾 \(latency(item.asrLatencyMs)), LLM \(latency(item.polishLatencyMs))"
+            print("[\(idx + 1)] \(fmt.string(from: item.createdAt)) (\(String(format: "%.1fs", item.durationSeconds)), \(item.status.rawValue), \(timing)) \(summary)")
         }
         if !showAll && totalCount > defaultLimit {
             print("仅展示最近 \(defaultLimit) 条（共 \(totalCount) 条），加 --all 查看全部。")

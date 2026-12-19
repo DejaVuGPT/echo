@@ -296,6 +296,7 @@ public actor RecordingPipeline {
         skipPolish: Bool = false,
         outputMode: OutputMode = .polish,
         captureInterrupted: Bool,
+        latency: RecordingLatency = RecordingLatency(),
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
         guard let asr = asrClient, let writer = activeWAV.current else { return nil }
@@ -324,6 +325,7 @@ public actor RecordingPipeline {
                 onStage?(.finalizingASR(liveChars: await asr.currentLiveCharCount))
                 await pendingSender?.value
                 try Task.checkCancellation()
+                latency.startASR(duration: writer.durationSeconds)
                 return try await asr.finish(waitTimeoutSeconds: 6.0)
             } onCancel: {
                 pendingSender?.cancel()
@@ -332,6 +334,7 @@ public actor RecordingPipeline {
             // An interrupted ASR may return empty text instead of throwing.
             try Task.checkCancellation()
         } catch {
+            latency.endASR()
             await cleanup.cancel(asr)
             if Task.isCancelled || error is CancellationError {
                 throw CancellationError()
@@ -345,6 +348,7 @@ public actor RecordingPipeline {
             throw PipelineFailure.asrFailed(reason)
         }
 
+        latency.endASR(ms: result.finishLatencyMs, reconnects: result.reconnectCount)
         let raw = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let lostBytes = result.droppedAudioBytes + droppedBytes
         let incomplete = captureInterrupted || !result.serverConfirmedFinish || result.encounteredTransportError || lostBytes != 0
@@ -384,7 +388,7 @@ public actor RecordingPipeline {
 
         // Keep the warning and the pending draft, but never offer Chinese as translated output.
         if captureInterrupted && outputMode == .translateToEnglish {
-            return PipelineCompletion(entry: rawSavedEntry, textToOutput: "", usedRawFallback: false)
+            return PipelineCompletion(entry: rawSavedEntry, textToOutput: "", usedRawFallback: false, chunkCount: 0)
         }
 
         let polished: PolishResult
@@ -398,16 +402,20 @@ public actor RecordingPipeline {
                     recentHistory: Self.recentHistory(for: entry, in: historyStore),
                     polisherFactory: polisherFactory
                 ) { progress in
+                    latency.startLLM(chunks: progress.chunkCount)
                     onStage?(outputMode == .translateToEnglish ? .translating(progress) : .polishing(progress))
                 }
+                if !polished.skipped { latency.endLLM(ms: polished.latencyMs, chunks: polished.chunkCount) }
             } catch {
+                let chunks = latency.endLLM()
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
                 entry.status = .polishFailed
                 entry.errorMessage = error.localizedDescription
                 entry = try persist(entry, replacing: rawSavedEntry)
                 try Self.checkWinner(entry, mode: outputMode, allowFailure: true)
                 guard outputMode == .polish && config.fallbackToRawOnPolishError else { throw error }
-                return PipelineCompletion(entry: entry, textToOutput: entry.preferredText, usedRawFallback: !entry.hasPolishedText)
+                return PipelineCompletion(entry: entry, textToOutput: entry.preferredText,
+                                          usedRawFallback: !entry.hasPolishedText, chunkCount: chunks)
             }
         }
 
@@ -418,7 +426,8 @@ public actor RecordingPipeline {
         entry = try persist(entry, replacing: rawSavedEntry)
         try Self.checkWinner(entry, mode: outputMode)
         return PipelineCompletion(
-            entry: entry, textToOutput: entry.preferredText, usedRawFallback: false, chunkCount: polished.chunkCount
+            entry: entry, textToOutput: entry.preferredText, usedRawFallback: false,
+            chunkCount: polished.skipped ? 0 : polished.chunkCount
         )
     }
 

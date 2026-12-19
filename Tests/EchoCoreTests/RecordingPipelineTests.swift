@@ -21,6 +21,7 @@ private actor Signal {
 private struct TestASR: RealtimeASRSession {
     var text = "离线"
     var confirmed = true
+    var reconnects = 0
     var dropped = 0
     var transportError = false
     var started: Flag?
@@ -35,7 +36,7 @@ private struct TestASR: RealtimeASRSession {
     func finish(waitTimeoutSeconds: Double) async throws -> ASRResult {
         try await onFinish()
         return ASRResult(
-            transcript: text, segmentCount: 1, reconnectCount: 0, finishLatencyMs: 1,
+            transcript: text, segmentCount: 1, reconnectCount: reconnects, finishLatencyMs: 1,
             serverConfirmedFinish: confirmed, droppedAudioBytes: dropped, encounteredTransportError: transportError
         )
     }
@@ -391,6 +392,21 @@ extension TestRunner {
 
     func recordingPipelineTests() async {
         await translationPipelineTests()
+        await runTest("pipelineLatencyUsesThisRecordingsASRAndLLMCounts") {
+            let f = try RecordingFixture(root)
+            let latency = RecordingLatency()
+            let pipe = f.pipeline(asr: TestASR(reconnects: 2)) { raw, _, _, _, _ in
+                PolishResult(text: raw, latencyMs: 790, chunkCount: 3)
+            }
+            try await f.record(pipe)
+            let result = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
+            let line = latency.finish(.ok)?.line
+            try expect(result?.chunkCount == 3 && line?.hasSuffix("asr=1ms | llm=790ms | reconnect=2 | chunks=3") == true,
+                       "lost reconnects or actual chunk count")
+            try expect(!FileManager.default.fileExists(atPath: EchoPaths.latencyLogURL.path),
+                       "pipeline wrote an App-only log")
+        }
+
         await runTest("injectedRecordingAndRetry") {
             let recordings = root.appendingPathComponent("injected-recordings")
             let history = HistoryStore(fileURL: root.appendingPathComponent("entries.jsonl"), recordingsDir: recordings)
@@ -694,15 +710,26 @@ extension TestRunner {
             for fallback in [true, false] {
                 var f = try RecordingFixture(root)
                 f.config.fallbackToRawOnPolishError = fallback
-                let pipe = f.pipeline { _, _, _, _, _ in throw URLError(.timedOut) }
+                let latency = RecordingLatency()
+                let pipe = f.pipeline { _, _, _, _, progress in
+                    progress?(PolishProgress(generatedChars: 0, totalSourceChars: 2, previewText: "",
+                                             chunkCount: 2, completedChunks: 0))
+                    throw URLError(.timedOut)
+                }
                 try await f.record(pipe)
                 if fallback {
-                    let result = try await pipe.finishAndPolish()
+                    let result = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
+                    try expect(result?.chunkCount == 2, "fallback lost chunk count")
                     try expect(result?.usedRawFallback == true && result?.textToOutput == "离线", "missing fallback")
                 } else {
-                    let error = try await expectedFailure { try await pipe.finishAndPolish() }
+                    let error = try await expectedFailure {
+                        try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
+                    }
                     try expect((error as? URLError)?.code == .timedOut, "wrong polish error")
                 }
+                let line = latency.finish(fallback ? .fallback : .failed)?.line
+                try expect(line?.hasSuffix("chunks=2") == true && line?.contains("llm=-") == false,
+                           "failed LLM attempt not timed")
                 let saved = try f.diskEntry()
                 try expect(saved.status == .polishFailed && saved.errorMessage != nil, "polish failure not saved")
                 try f.verifyAudio(saved)
@@ -711,9 +738,12 @@ extension TestRunner {
 
         await runTest("pipelineOnlyDeletesConfirmedSilence") {
             let f = try RecordingFixture(root)
-            let pipe = f.pipeline(asr: TestASR(text: "  \n"))
+            let pipe = f.pipeline(asr: TestASR(text: "  \n", reconnects: 1))
+            let latency = RecordingLatency()
             try await f.record(pipe)
-            let result = try await pipe.finishAndPolish()
+            let result = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
+            try expect(latency.finish(.noSpeech)?.line.hasSuffix("asr=1ms | llm=- | reconnect=1 | chunks=0") == true,
+                       "silence lost ASR measurements")
             try expect(result == nil && f.store.recent().isEmpty, "silence produced a history record")
             try expect(try f.wavs().isEmpty, "confirmed silence was retained")
         }
@@ -906,6 +936,7 @@ extension TestRunner {
             try await f.record(pipe)
             let result = try await pipe.finishAndPolish(skipPolish: true)
             try expect(result?.textToOutput == "离线" && result?.entry.status == .completed, "skip failed")
+            try expect(result?.chunkCount == 0, "explicit skip counted as a chunk")
             let disk = try f.diskEntry()
             try expect(disk.polishedText == nil && disk.polishLatencyMs == nil && disk.preferredText == "离线",
                        "skipped text became a polished draft")
@@ -971,7 +1002,11 @@ extension TestRunner {
             let pipe = RecordingPipeline(config: f.config, historyStore: f.store,
                                          asrFactory: { _, _, _, _ in TestASR() }, polisherFactory: factory)
             try await f.record(pipe)
-            _ = try await pipe.finishAndPolish()
+            let latency = RecordingLatency()
+            let completion = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
+            try expect(completion?.chunkCount == 0 &&
+                       latency.finish(.ok)?.line.hasSuffix("llm=- | reconnect=0 | chunks=0") == true,
+                       "automatic short-text skip counted as LLM work")
             let skipped = try f.diskEntry()
             try expect(skipped.status == .completed && skipped.polishedText == nil && skipped.preferredText == "离线",
                        "automatic threshold ignored")

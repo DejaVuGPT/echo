@@ -17,6 +17,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private final class ActiveSession {
         let id: UUID
         let pipeline: RecordingPipeline
+        private static let logQueue = DispatchQueue(label: "echo.latency", qos: .utility)
+        var latency: RecordingLatency? // History actions have no recording.
         let levelBridge = AudioLevelBridge()
         var startedAtUptimeNs: UInt64 = 0
         let outputMode: OutputMode
@@ -34,6 +36,16 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var restoreFailed = false
         var startPID: pid_t?
         var targetPID: pid_t?
+
+        func markStop() {
+            let duration = startedAtUptimeNs == 0 ? nil : Double(AudioLevelBridge.nowUptimeNs() - startedAtUptimeNs) / 1e9
+            latency?.stop(duration: duration)
+        }
+
+        func log(_ status: LatencyLog.Status) {
+            guard let record = latency?.finish(status) else { return }
+            Self.logQueue.async { record.append() }
+        }
 
         init(id: UUID, pipeline: RecordingPipeline, outputMode: OutputMode, isTemporaryTranslation: Bool = false) {
             self.id = id
@@ -77,6 +89,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopElapsedTimer()
         overlay.hide()
         let session = activeSession
+        session?.markStop()
+        session?.log(.cancelled)
         activeSession = nil
         session?.captureSession?.stop(drainTail: true)
         let _ = session?.drained.wait(timeout: .now() + .seconds(2))
@@ -323,6 +337,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         })
         let session = ActiveSession(id: id, pipeline: pipe, outputMode: outputMode)
+        session.latency = RecordingLatency()
         beginSession(session, state: .starting)
         let front = ActiveWindowContext.currentFrontApp()
         session.startPID = front.pid
@@ -391,6 +406,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 await pipe.cancel()
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
+                session.log(.failed)
                 self.lastErrorText = error.localizedDescription
                 self.overlay.showToast("启动录音失败：\(error.localizedDescription)", isError: true, duration: 3.5)
                 self.endSession(session)
@@ -400,7 +416,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func stopAndPolish(interrupted: Bool = false) {
         guard case .recording = state, let session = activeSession,
-              let capture = session.captureSession else { return }
+              let capture = session.captureSession, let latency = session.latency else { return }
+        session.markStop()
         let pipe = session.pipeline
         stopElapsedTimer()
         let target = ActiveWindowContext.currentFrontApp()
@@ -431,7 +448,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 let saved = session.savedFlag
                 let result = try await pipe.finishAndPolish(
-                    outputMode: session.outputMode, captureInterrupted: captureInterrupted
+                    outputMode: session.outputMode, captureInterrupted: captureInterrupted, latency: latency
                 ) { [weak self] stage in
                     if case .rawSaved = stage { saved.withLock { $0 = true } }
                     Task { @MainActor in
@@ -441,18 +458,21 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 guard let completion = result else {
+                    session.log(.noSpeech)
                     self.overlay.showToast("未检测到语音内容", duration: 1.5)
                     return
                 }
                 if captureInterrupted {
+                    session.log(.failed)
                     let warning = completion.entry.asrWarning ?? "麦克风采集中断，已保留录音"
                     self.lastErrorText = warning
                     self.overlay.showToast(warning, isError: true, duration: 4)
                     return
                 }
-                self.output(completion, targetPID: session.targetPID)
+                self.output(completion, session: session)
             } catch {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
+                session.log(.failed)
                 var message = error.localizedDescription
                 if case PipelineFailure.asrFailed = error {
                     message += "，录音已留底，可在历史菜单中打开"
@@ -467,21 +487,26 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func output(_ completion: PipelineCompletion, targetPID: pid_t?) {
+    private func output(_ completion: PipelineCompletion, session: ActiveSession) {
         let fallback = completion.usedRawFallback ? "润色失败，已回退 ASR 原文" : nil
         let warnings = [fallback, completion.entry.asrWarning].compactMap { $0 }
         let warning = warnings.isEmpty ? nil : warnings.joined(separator: "。")
         if let warning { lastErrorText = warning }
 
+        let targetPID = session.targetPID
         let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard let targetPID, let currentPID, currentPID == targetPID else {
-            let reason = targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
-            copyText(completion.textToOutput, message: "\(reason)，已复制（Cmd+V 粘贴）", warning: warning)
-            return
-        }
-
-        let outcome = ClipboardPaster.paste(completion.textToOutput, expectedPID: targetPID,
+        let outcome: PasteOutcome
+        let copyNotice: String
+        if let targetPID, let currentPID, currentPID == targetPID {
+            outcome = ClipboardPaster.paste(completion.textToOutput, expectedPID: targetPID,
                                             restoreDelayMs: config.pasteRestoreDelayMs)
+            copyNotice = "前台应用已变化或无法确认，已复制（Cmd+V 粘贴）"
+        } else {
+            let reason = targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
+            copyNotice = "\(reason)，已复制（Cmd+V 粘贴）"
+            outcome = ClipboardPaster.copyToClipboard(completion.textToOutput) ? .copiedDueToAppSwitch : .pasteFailed
+        }
+        session.log(outcome == .pasteFailed ? .failed : (completion.usedRawFallback ? .fallback : .ok))
         switch outcome {
         case .pasted:
             if let warning {
@@ -492,7 +517,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .pasteFailed:
             showPasteFailure(warning: warning)
         case .copiedDueToAppSwitch:
-            showCopyNotice("前台应用已变化或无法确认，已复制（Cmd+V 粘贴）", warning: warning)
+            showCopyNotice(copyNotice, warning: warning)
         case .copiedOnlyNeedsAccessibility:
             showCopyNotice("已复制到剪贴板（请授予辅助功能以自动粘贴）", warning: warning, needsPermission: true)
         }
@@ -531,6 +556,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancelActiveSession() {
         guard let session = activeSession else { return }
+        session.markStop()
         switch state {
         case .idle:
             return
@@ -550,6 +576,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 (session.rawSaved ? "已取消\(action)（ASR 原文已保存在历史记录）" : "已取消转写")
             overlay.showToast(message, duration: 2)
         }
+        session.log(.cancelled)
         SoundFeedback.play(.cancel, enabled: config.interactionSounds)
         endSession(session)
     }

@@ -147,6 +147,7 @@ class CLITests(unittest.TestCase):
                     self.assertNotIn("历史菜单", result.stderr)
                     self.assertNotIn("录音已留底", result.stderr)
                     self.assertEqual("录音已保留" in result.stderr, save)
+                    self.assertFalse((self.config_dir / "latency.log").exists())
                     self.assertFalse(list(self.root.glob("echo-replay-*")))
                     if not save:
                         self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
@@ -238,6 +239,22 @@ class CLITests(unittest.TestCase):
             for _, _, _, expected in rows:
                 self.assertIn(expected, result.stdout)
             self.assertEqual(history.read_bytes(), before)
+
+    def test_history_shows_stored_latencies_including_zero_and_missing(self):
+        history = self.config_dir / "history/entries.jsonl"
+        history.parent.mkdir()
+        timings = [{"asrLatencyMs": 340, "polishLatencyMs": 790}, {"asrLatencyMs": 0}, {}]
+        history.write_text("".join(json.dumps({
+            "id": str(i), "createdAt": f"2026-01-01T00:00:0{i}Z", "durationSeconds": 1,
+            "rawText": "原文", "status": "completed", **timing,
+        }) + "\n" for i, timing in enumerate(timings)))
+        for flags in [(), ("--all",)]:
+            result = self.invoke("history", *flags)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("ASR收尾 340ms, LLM 790ms", result.stdout)
+            self.assertIn("ASR收尾 0ms, LLM -", result.stdout)
+            self.assertIn("ASR收尾 -, LLM -", result.stdout)
+            self.assertFalse((self.config_dir / "latency.log").exists())
 
     def test_history_truncates_by_default_and_supports_all(self):
         history_dir = self.config_dir / "history"

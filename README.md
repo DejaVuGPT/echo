@@ -269,6 +269,7 @@ Swfit -> Swift
 - `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
 - `~/.config/echo/vocab.txt`（首次创建时 `0600`）：个人词表与误听纠错映射
 - `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿或英文译稿）；菜单从最近一次已发布的内存快照读取最新 20 条及总数，不等待磁盘提交。超过 20 条时显示 `最近记录（20 / 总数）`。当天显示 `HH:mm`，其他日期显示 `MM-dd HH:mm`
+- `~/.config/echo/latency.log`（`0600`）：仅 App 录音写入，保留最近 1000 行，不含正文。觉得慢时看最后一行：`total` 是停录到输出的总耗时，`asr` 和 `llm` 是识别收尾和润色或翻译耗时，`reconnect` 和 `chunks` 是重连次数和分段数
 - `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别、整理或翻译失败、原文待处理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
 
@@ -287,6 +288,8 @@ swift run echo-cli doctor
 swift run echo-cli history          # 默认展示最近 20 条
 swift run echo-cli history --all    # 查看全部本地历史
 ```
+
+`echo-cli history` 直接显示历史中已有的耗时（如 `ASR收尾 340ms, LLM 790ms`），缺失显示 `-`，不读取 `latency.log`。
 
 ### 显式联网联调与音频回放
 

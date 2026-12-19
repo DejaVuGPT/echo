@@ -90,6 +90,7 @@ final class TestRunner {
         await waveformMeterTests()
         await polisherTests()
         await realtimeASRTests()
+        await latencyLogTests()
         await recordingPipelineTests()
     }
 
