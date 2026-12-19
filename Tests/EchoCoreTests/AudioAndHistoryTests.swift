@@ -3,6 +3,81 @@ import Foundation
 
 extension TestRunner {
     func audioAndHistoryTests() async {
+        await runTest("historyOutputModePreservesFutureValuesAndDetectsStaleSnapshots") {
+            let dir = root.appendingPathComponent("history-modes")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            let future = #"{"id":"future","createdAt":"2026-01-01T00:00:00Z","durationSeconds":1,"rawText":"原文","status":"raw_saved","outputMode":"future_mode"}"#
+            try Data((future + "\n").utf8).write(to: file)
+            func open() -> HistoryStore { HistoryStore(fileURL: file, recordingsDir: dir) }
+            let store = open()
+            guard let unknown = store.recent().first else { throw TestFailure(description: "future row discarded") }
+            try expect(unknown.outputMode == nil && unknown.hasUnknownOutputMode, "future mode treated as legacy")
+            let legacy = HistoryEntry(id: "legacy", createdAt: unknown.createdAt.addingTimeInterval(1), rawText: "旧稿")
+            try store.upsert(legacy)
+            for (index, mode) in [OutputMode.polish, .translateToEnglish].enumerated() {
+                let date = legacy.createdAt.addingTimeInterval(Double(index + 1))
+                try store.upsert(HistoryEntry(id: mode.rawValue, createdAt: date, rawText: "口述", outputMode: mode))
+            }
+            let reloaded = open().recent()
+            try expect(reloaded.map(\.id) == ["translate_to_english", "polish", "legacy", "future"], "lost history rows")
+            try expect(reloaded.map(\.outputMode) == [.translateToEnglish, .polish, nil, nil] &&
+                       reloaded.map(\.hasUnknownOutputMode) == [false, false, false, true], "mode round-trip failed")
+            let jsonl = try String(contentsOf: file, encoding: .utf8)
+            try expect(jsonl.contains("future_mode") && !jsonl.contains("rawOutputMode"), "future mode was rewritten")
+
+            var overwrite = unknown
+            overwrite.outputMode = .translateToEnglish
+            overwrite.status = .completed
+            overwrite.polishedText = "Unexpected"
+            try expect(try store.commit(overwrite, replacing: unknown) == unknown, "known mode replaced future row")
+            for current in [unknown, reloaded[0]] {
+                var stale = current
+                stale.outputMode = nil
+                var proposed = stale
+                proposed.status = .polishFailed
+                let winner = try store.commit(proposed, replacing: stale)
+                try expect(winner == current, "snapshot check ignored a mode-only difference")
+            }
+        }
+
+        await runTest("historyOnlySameModeSuccessMayReplaceProtectedSnapshots") {
+            let file = root.appendingPathComponent("mode-competition/entries.jsonl")
+            func open() -> HistoryStore { HistoryStore(fileURL: file, recordingsDir: root) }
+            for mode in [OutputMode.polish, .translateToEnglish] {
+                let first = open()
+                let draft = HistoryEntry(rawText: "原文", outputMode: mode)
+                try first.upsert(draft)
+                let second = open()
+                var failed = draft
+                failed.status = .polishFailed
+                failed.errorMessage = "timeout"
+                try second.upsert(failed)
+                let other: OutputMode = mode == .polish ? .translateToEnglish : .polish
+                var late = draft
+                late.outputMode = other
+                late.status = .completed
+                late.polishedText = "other mode"
+                let before = try Data(contentsOf: file)
+                let refused = try first.commit(late, replacing: draft)
+                try expect(refused.status == .polishFailed && refused.outputMode == mode, "stale cross-mode success won")
+                try expect(try Data(contentsOf: file) == before, "stale cross-mode result rewrote history")
+
+                // Explicit polish and a legacy nil mode are the same language.
+                var same = late
+                same.outputMode = mode == .polish ? nil : mode
+                same.polishedText = "winner"
+                let winner = try first.commit(same, replacing: draft)
+                try expect(winner.effectiveOutputMode == mode && winner.preferredText == "winner",
+                           "same-mode success could not supersede a failure")
+                let success = try Data(contentsOf: file)
+                let current = try second.commit(late, replacing: winner)
+                try expect(current.preferredText == "winner" && current.effectiveOutputMode == mode,
+                           "even a fresh cross-mode proposal must not replace successful text")
+                try expect(try Data(contentsOf: file) == success, "successful draft changed on disk")
+            }
+        }
+
         await runTest("audioWAVRoundTripAndRMS") {
             let wavURL = root.appendingPathComponent("sample.wav")
             var pcm = Data()

@@ -48,18 +48,19 @@ private struct RecordingFixture: Sendable {
     var config: EchoConfig
     let pcm = Data([1, 2, 3, 4])
 
-    init(_ root: URL, keep: Int = 0) throws {
+    init(_ root: URL, keep: Int = 0, translationReady: Bool = false) throws {
         let dir = root.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         recordings = dir.appendingPathComponent("recordings")
         file = dir.appendingPathComponent("entries.jsonl")
         store = HistoryStore(fileURL: file, recordingsDir: recordings, keepRecordings: keep)
-        config = EchoConfig(vocabPath: dir.appendingPathComponent("vocab.txt").path)
+        config = EchoConfig(vocabPath: dir.appendingPathComponent("vocab.txt").path, keepAudioRecordings: keep)
+        if translationReady { config.llm.apiKey = "fixture" }
     }
 
     func pipeline(
         asr: TestASR = TestASR(),
-        polish: @escaping PolishHandler = { raw, _, _, _ in PolishResult(text: raw + "。", latencyMs: 2) }
+        polish: @escaping PolishHandler = { raw, _, _, _, _ in PolishResult(text: raw + "。", latencyMs: 2) }
     ) -> RecordingPipeline {
         RecordingPipeline(
             config: config, historyStore: store, recordingsDirectory: recordings,
@@ -67,8 +68,8 @@ private struct RecordingFixture: Sendable {
         )
     }
 
-    func record(_ pipe: RecordingPipeline) async throws {
-        try await pipe.start(activeApp: "Echo")
+    func record(_ pipe: RecordingPipeline, mode: OutputMode = .polish) async throws {
+        try await pipe.start(activeApp: "Echo", outputMode: mode)
         await pipe.appendAudio(pcm)
     }
 
@@ -87,11 +88,20 @@ private struct RecordingFixture: Sendable {
         }
     }
 
+    func snapshot() throws -> [String: Data] {
+        var files = [file.path: try Data(contentsOf: file)]
+        for path in try FileManager.default.subpathsOfDirectory(atPath: recordings.path) {
+            let url = recordings.appendingPathComponent(path)
+            files[url.path] = try url.hasDirectoryPath ? Data() : Data(contentsOf: url)
+        }
+        return files
+    }
+
     func completeAfterRestart(protecting old: URL, expected: Data) async throws {
         let restarted = HistoryStore(fileURL: file, recordingsDir: recordings, limit: 1, keepRecordings: 0)
         let next = RecordingPipeline(config: config, historyStore: restarted,
                                      asrFactory: { _, _, _, _ in TestASR() },
-                                     polisherFactory: { _, _ in { raw, _, _, _ in PolishResult(text: raw, latencyMs: 0) } })
+                                     polisherFactory: { _, _ in { raw, _, _, _, _ in PolishResult(text: raw, latencyMs: 0) } })
         try await record(next)
         let result = try await next.finishAndPolish()
         try expect(result?.entry.status == .completed, "next session did not commit")
@@ -119,8 +129,268 @@ private func expectedFailure<T>(_ body: () async throws -> T) async throws -> Er
     throw TestFailure(description: "expected operation to fail")
 }
 
+func futureHistoryEntry() throws -> HistoryEntry {
+    let json = #"{"id":"unknown","createdAt":0,"durationSeconds":1,"rawText":"原文","polishedText":"future","status":"completed","outputMode":"future"}"#
+    return try JSONDecoder().decode(HistoryEntry.self, from: Data(json.utf8))
+}
+
 extension TestRunner {
+    private func translationPipelineTests() async {
+        await runTest("translationPersistsModeBeforeLLMAndPublishesOnlyTranslationProgress") {
+            let f = try RecordingFixture(root, keep: 1, translationReady: true)
+            try f.store.upsert(HistoryEntry(createdAt: Date().addingTimeInterval(-10), activeApp: "Echo",
+                                            rawText: "前条", polishedText: "前条整理稿", status: .completed))
+            let saved = Flag(), translating = Flag(), polishing = Flag()
+            let progress = PolishProgress(generatedChars: 2, totalSourceChars: 2, previewText: "Of",
+                                          chunkCount: 1, completedChunks: 0)
+            let pipe = f.pipeline { raw, app, recent, mode, publish in
+                let draft = try f.diskEntry()
+                try expect(saved.isSet && draft.status == .rawSaved && draft.outputMode == .translateToEnglish,
+                           "LLM started before the English draft reached disk")
+                try expect(raw == "离线" && draft.rawText == raw && app == "Echo" &&
+                           recent == nil && mode == .translateToEnglish, "wrong translation input")
+                try f.verifyAudio(draft)
+                publish?(progress)
+                return PolishResult(text: "Offline", latencyMs: 3)
+            }
+            try await f.record(pipe, mode: .translateToEnglish)
+            let result = try await pipe.finishAndPolish(outputMode: .translateToEnglish) { stage in
+                switch stage {
+                case .rawSaved(let entry) where entry.outputMode == .translateToEnglish: saved.set()
+                case .translating(let value) where value == progress: translating.set()
+                case .polishing: polishing.set()
+                default: break
+                }
+            }
+            try expect(translating.isSet && !polishing.isSet && result?.textToOutput == "Offline" &&
+                       result?.usedRawFallback == false, "incorrect translation completion")
+            let disk = try f.diskEntry()
+            try expect(disk.status == .completed && disk.polishedText == "Offline" && disk.polishLatencyMs == 3 &&
+                       disk.outputMode == .translateToEnglish, "lost completed translation")
+            try f.verifyAudio(disk)
+        }
+
+        await runTest("translationReadinessBlocksStartFinishRetryAndTemporaryRequests") {
+            for enabled in [false, true] {
+                var f = try RecordingFixture(root)
+                f.config.llm = LLMConfig(enabled: enabled, apiKeyEnv: "ECHO_UNSET_\(UUID())")
+                let started = Flag(), called = Flag()
+                let pipe = f.pipeline(asr: TestASR(started: started)) { _, _, _, _, _ in
+                    called.set()
+                    return PolishResult(text: "unexpected", latencyMs: 1)
+                }
+                let start = try await expectedFailure { try await pipe.start(activeApp: nil, outputMode: .translateToEnglish) }
+                let hint = enabled ? "llm.apiKey" : "llm.enabled"
+                try expect(start.localizedDescription.contains(hint) && !started.isSet &&
+                           !FileManager.default.fileExists(atPath: f.recordings.path), "invalid setup reached WAV or ASR")
+                // Simulate changing to translation at stop, bypassing the start check.
+                try await f.record(pipe)
+                let finish = try await expectedFailure { try await pipe.finishAndPolish(outputMode: .translateToEnglish) }
+                let failed = try f.diskEntry()
+                try expect(finish.localizedDescription.contains(hint) && failed.status == .polishFailed &&
+                           failed.errorMessage == finish.localizedDescription && failed.outputMode == .translateToEnglish,
+                           "finish bypassed translation readiness")
+                try f.verifyAudio(failed)
+                let before = try f.snapshot()
+                let retry = try await expectedFailure { try await pipe.retryPolish(entry: failed) }
+                let temporary = try await expectedFailure {
+                    try await RecordingPipeline.translateEntry(entry: failed, config: f.config)
+                }
+                try expect([retry, temporary].allSatisfy { $0.localizedDescription.contains(hint) } && !called.isSet,
+                           "invalid translation reached the polisher")
+                try expect(try f.snapshot() == before, "readiness failure modified the draft")
+            }
+        }
+
+        await runTest("translationRequiresRawPersistenceAndUninterruptedCapture") {
+            for interrupted in [false, true] {
+                let f = try RecordingFixture(root, translationReady: true)
+                let called = Flag()
+                let pipe = f.pipeline { _, _, _, _, _ in
+                    called.set()
+                    return PolishResult(text: "unexpected", latencyMs: 0)
+                }
+                try await f.record(pipe, mode: .translateToEnglish)
+                if interrupted {
+                    let result = try await pipe.finishAndPolish(outputMode: .translateToEnglish, captureInterrupted: true)
+                    let saved = try f.diskEntry()
+                    try expect(result?.textToOutput.isEmpty == true && saved.rawText == "离线" &&
+                               saved.outputMode == .translateToEnglish && saved.status == .rawSaved &&
+                               saved.asrWarning?.contains("采集中断") == true, "interrupted translation leaked raw text")
+                    try f.verifyAudio(saved)
+                } else {
+                    try FileManager.default.createDirectory(at: f.file, withIntermediateDirectories: false)
+                    let error = try await expectedFailure { try await pipe.finishAndPolish(outputMode: .translateToEnglish) }
+                    try expect(error.localizedDescription.contains("历史写入失败") && f.store.recent().isEmpty,
+                               "failed raw write was not reported")
+                    try expect(try f.wavs().count == 1, "unsaved audio lost")
+                }
+                try expect(!called.isSet, "translated an interrupted or unsaved transcript")
+            }
+        }
+
+        await runTest("translationNeverFallsBackAndRetryUsesPersistedMode") {
+            for outcome in ["skipFlag", "skipped", "empty", "timeout"] {
+                let f = try RecordingFixture(root, keep: 0, translationReady: true)
+                let called = Flag()
+                let pipe = f.pipeline { raw, _, _, _, _ in
+                    called.set()
+                    if outcome == "timeout" { throw URLError(.timedOut) }
+                    if outcome == "empty" { return PolishResult(text: " \n", latencyMs: 1) }
+                    return PolishResult(text: raw, latencyMs: 0, skipped: true)
+                }
+                try await f.record(pipe, mode: .translateToEnglish)
+                let error = try await expectedFailure {
+                    try await pipe.finishAndPolish(skipPolish: outcome == "skipFlag", outputMode: .translateToEnglish)
+                }
+                let failed = try f.diskEntry()
+                try expect(f.config.fallbackToRawOnPolishError && called.isSet == (outcome != "skipFlag") &&
+                           failed.status == .polishFailed && !failed.hasPolishedText && failed.rawText == "离线" &&
+                           failed.errorMessage == error.localizedDescription, "translation failure treated as success")
+                try f.verifyAudio(failed)
+                let retryFailure = try await expectedFailure { try await pipe.retryPolish(entry: failed) }
+                try expect(retryFailure.localizedDescription == error.localizedDescription, "invalid retry accepted")
+                let draft = try f.diskEntry()
+                try f.verifyAudio(draft)
+                let retry = f.pipeline { raw, _, history, mode, _ in
+                    try expect(mode == .translateToEnglish && raw == "离线" && history == nil, "retry changed mode")
+                    return PolishResult(text: "Offline", latencyMs: 8)
+                }
+                let success = try await retry.retryPolish(entry: draft)
+                try expect(success.status == .completed && success.outputMode == .translateToEnglish &&
+                           success.errorMessage == nil && success.preferredText == "Offline", "English retry failed")
+                try expect(try f.wavs().isEmpty, "clean retry ignored zero retention")
+            }
+        }
+
+        await runTest("translationCancellationLeavesPendingRawSnapshotAndUnknownRetryIsRejected") {
+            let f = try RecordingFixture(root, translationReady: true)
+            let gate = TestGate()
+            defer { Task { await gate.open() } }
+            let pipe = f.pipeline { _, _, _, _, _ in
+                await gate.wait()
+                return PolishResult(text: "Late", latencyMs: 3)
+            }
+            try await f.record(pipe, mode: .translateToEnglish)
+            let task = Task { try await pipe.finishAndPolish(outputMode: .translateToEnglish) }
+            try await eventually("translation never started") { await gate.waiting }
+            let before = try f.snapshot()
+            task.cancel()
+            await gate.open()
+            let cancelled = try await expectedFailure { try await task.value }
+            try expect(cancelled is CancellationError, "late translation succeeded")
+            try expect(try f.snapshot() == before && f.diskEntry().status == .rawSaved, "cancelled translation committed")
+            let unknown = try futureHistoryEntry()
+            try f.store.upsert(unknown)
+            let bytes = try f.snapshot()
+            let error = try await expectedFailure { try await pipe.retryPolish(entry: unknown) }
+            guard case PipelineFailure.unknownOutputMode = error else { throw TestFailure(description: "retried future mode") }
+            try expect(try f.snapshot() == bytes && error.localizedDescription.contains("未知"), "modified future mode")
+        }
+
+        await runTest("finishFallbackAndRetryNeverOutputAnotherWritersMode") {
+            for action in ["translate", "fallback", "retry", "otherFailure", "future"] {
+                let f = try RecordingFixture(root, keep: 1, translationReady: true)
+                let mode: OutputMode = action == "fallback" ? .polish : .translateToEnglish
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let pipe = f.pipeline { _, _, _, _, _ in
+                    await gate.wait()
+                    if action == "fallback" { throw URLError(.timedOut) }
+                    return PolishResult(text: "Late", latencyMs: 5)
+                }
+                let task: Task<Void, Error>
+                if action == "retry" {
+                    let draft = HistoryEntry(rawText: "原文", outputMode: mode)
+                    try f.store.upsert(draft)
+                    task = Task { _ = try await pipe.retryPolish(entry: draft) }
+                } else {
+                    try await f.record(pipe, mode: mode)
+                    task = Task { _ = try await pipe.finishAndPolish(outputMode: mode) }
+                }
+                try await eventually("no suspended LLM") { await gate.waiting }
+                let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
+                let draft = try f.diskEntry()
+                var winner = draft
+                winner.outputMode = mode == .polish ? .translateToEnglish : .polish
+                winner.status = action == "otherFailure" ? .polishFailed : .completed
+                winner.polishedText = action == "otherFailure" ? nil : (mode == .polish ? "Winner" : "获胜稿")
+                if action == "future" {
+                    let data = try JSONEncoder().encode(winner)
+                    let json = String(decoding: data, as: UTF8.self)
+                        .replacingOccurrences(of: #""outputMode":"polish""#, with: #""outputMode":"future""#)
+                    winner = try JSONDecoder().decode(HistoryEntry.self, from: Data(json.utf8))
+                    try expect(winner.hasUnknownOutputMode, "future-mode fixture not created")
+                }
+                let committed = try other.commit(winner, replacing: draft)
+                try expect(committed.outputMode == winner.outputMode, "fresh draft did not switch modes")
+                let before = try Data(contentsOf: f.file)
+                await gate.open()
+                let error = try await expectedFailure { try await task.value }
+                guard case PipelineFailure.historyUpdatedByOtherMode = error else {
+                    throw TestFailure(description: "cross-mode winner not reported")
+                }
+                try expect(error.localizedDescription.contains("未输出"), "missing no-output notice")
+                try expect(try Data(contentsOf: f.file) == before && f.diskEntry() == committed,
+                           "late result overwrote the other mode")
+            }
+        }
+
+        await runTest("temporaryTranslationNeverChangesHistoryOrAudio") {
+            let f = try RecordingFixture(root, keep: 1, translationReady: true)
+            let recording = f.pipeline()
+            try await f.record(recording)
+            _ = try await recording.finishAndPolish()
+            let entry = try f.diskEntry()
+            try f.verifyAudio(entry)
+            let pending = f.pipeline()
+            try await f.record(pending)
+            await pending.cancel(keepingAudio: true)
+            let before = try f.snapshot()
+            for outcome in ["success", "fail", "cancel", "skip", "empty"] {
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let progress = Flag()
+                let pipe = f.pipeline { raw, app, history, mode, publish in
+                    try expect(raw == entry.rawText && raw != entry.preferredText && app == "Echo" &&
+                               history == nil && mode == .translateToEnglish, "temporary request used the wrong source")
+                    publish?(PolishProgress(generatedChars: 1, totalSourceChars: 2, previewText: "O",
+                                            chunkCount: 1, completedChunks: 0))
+                    if outcome == "cancel" { await gate.wait() }
+                    if outcome == "fail" { throw URLError(.timedOut) }
+                    return PolishResult(text: outcome == "empty" ? "\n " : "Offline", latencyMs: 1, skipped: outcome == "skip")
+                }
+                let task = Task { try await pipe.translateEntry(entry) { _ in progress.set() } }
+                if outcome == "cancel" {
+                    try await eventually("temporary translation did not start") { await gate.waiting }
+                    task.cancel()
+                    await gate.open()
+                }
+                if outcome == "success" {
+                    let text = try await task.value
+                    try expect(text == "Offline", "wrong temporary translation")
+                } else {
+                    let error = try await expectedFailure { try await task.value }
+                    switch (outcome, error) {
+                    case ("cancel", is CancellationError), ("skip", PipelineFailure.translationSkipped),
+                         ("empty", PipelineFailure.emptyTranslation): break
+                    case ("fail", let failure as URLError) where failure.code == .timedOut: break
+                    default: throw TestFailure(description: "wrong temporary translation error")
+                    }
+                }
+                try expect(progress.isSet, "translation progress was not forwarded")
+                try expect(try f.snapshot() == before, "temporary translation changed JSONL or WAV files")
+            }
+            for invalid in [HistoryEntry(rawText: " \n"), HistoryEntry(rawText: "失败", status: .asrFailed)] {
+                let error = try await expectedFailure { try await recording.translateEntry(invalid) }
+                try expect(error.localizedDescription.contains("没有可翻译"), "invalid source translated")
+            }
+            try expect(try f.snapshot() == before, "invalid temporary request changed files")
+        }
+    }
+
     func recordingPipelineTests() async {
+        await translationPipelineTests()
         await runTest("injectedRecordingAndRetry") {
             let recordings = root.appendingPathComponent("injected-recordings")
             let history = HistoryStore(fileURL: root.appendingPathComponent("entries.jsonl"), recordingsDir: recordings)
@@ -129,7 +399,7 @@ extension TestRunner {
                 config: config, historyStore: history, recordingsDirectory: recordings,
                 asrFactory: { _, _, _, _ in TestASR() },
                 polisherFactory: { _, _ in
-                    { raw, app, _, _ in PolishResult(text: raw + (app ?? ""), latencyMs: 1) }
+                    { raw, app, _, _, _ in PolishResult(text: raw + (app ?? ""), latencyMs: 1) }
                 }
             )
             try await pipeline.start(activeApp: "Echo")
@@ -144,7 +414,7 @@ extension TestRunner {
             let updated = try await RecordingPipeline.retryPolish(
                 entry: result.entry, config: config, historyStore: history,
                 polisherFactory: { _, _ in
-                    { raw, _, _, _ in PolishResult(text: raw + "重试", latencyMs: 2) }
+                    { raw, _, _, _, _ in PolishResult(text: raw + "重试", latencyMs: 2) }
                 }
             )
             try expect(updated.polishedText == "离线重试", "retry did not use injected polisher")
@@ -188,7 +458,7 @@ extension TestRunner {
             let progressed = Flag()
             let progress = PolishProgress(generatedChars: 1, totalSourceChars: 2, previewText: "离",
                                           chunkCount: 1, completedChunks: 0)
-            let pipe = f.pipeline { raw, app, _, publish in
+            let pipe = f.pipeline { raw, app, _, _, publish in
                 try expect(app == "Echo - 标题", "late window title did not reach polisher")
                 publish?(progress)
                 return PolishResult(text: raw + "。", latencyMs: 2)
@@ -218,7 +488,7 @@ extension TestRunner {
                 let f = try RecordingFixture(root)
                 try f.store.upsert(HistoryEntry(createdAt: Date().addingTimeInterval(-10), activeApp: "Echo",
                                                 rawText: "前条", polishedText: "前条整理稿", status: .completed))
-                let pipe = f.pipeline { raw, app, recent, _ in
+                let pipe = f.pipeline { raw, app, recent, _, _ in
                     try expect(app == expectedLabel && recent == expectedHistory, "old app context reached LLM")
                     return PolishResult(text: raw + "。", latencyMs: 1)
                 }
@@ -240,7 +510,7 @@ extension TestRunner {
                 try expect(reopened.recent().count == 2, "missing history for retry")
                 let retry = try await RecordingPipeline.retryPolish(
                     entry: saved, config: f.config, historyStore: reopened,
-                    polisherFactory: { _, _ in { raw, app, recent, _ in
+                    polisherFactory: { _, _ in { raw, app, recent, _, _ in
                         try expect(app == expectedLabel && recent == expectedHistory, "retry leaked old app history")
                         return PolishResult(text: raw + "重试", latencyMs: 2)
                     } })
@@ -254,7 +524,7 @@ extension TestRunner {
             let pipe = RecordingPipeline(
                 config: f.config, historyStore: f.store,
                 asrFactory: { _, _, _, _ in TestASR() },
-                polisherFactory: { _, _ in { raw, _, _, _ in PolishResult(text: raw, latencyMs: 0) } }
+                polisherFactory: { _, _ in { raw, _, _, _, _ in PolishResult(text: raw, latencyMs: 0) } }
             )
             try await f.record(pipe)
             _ = try await pipe.finishAndPolish(skipPolish: true)
@@ -298,7 +568,7 @@ extension TestRunner {
             for text in ["", "中断前的原文"] {
                 let f = try RecordingFixture(root)
                 let called = Flag()
-                let pipe = f.pipeline(asr: TestASR(text: text)) { _, _, _, _ in
+                let pipe = f.pipeline(asr: TestASR(text: text)) { _, _, _, _, _ in
                     called.set()
                     return PolishResult(text: "unexpected", latencyMs: 0)
                 }
@@ -328,7 +598,7 @@ extension TestRunner {
                     return try WAVWriter(url: url, handle: FileHandle(forReadingFrom: url))
                 },
                 asrFactory: { _, _, _, _ in TestASR() },
-                polisherFactory: { _, _ in { _, _, _, _ in throw TestFailure(description: "polished damaged audio") } }
+                polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "polished damaged audio") } }
             )
             try await pipe.start(activeApp: "Echo")
             let failure = try await expectedFailure { try await pipe.finishAndPolish() }
@@ -353,7 +623,7 @@ extension TestRunner {
             let stageSeen = Flag()
             let entered = Signal()
             let release = Signal()
-            let pipe = f.pipeline { _, _, _, _ in
+            let pipe = f.pipeline { _, _, _, _, _ in
                 await entered.signal()
                 await release.wait() // Deliberately ignore Task.cancel() until explicitly released.
                 return PolishResult(text: "迟到整理稿", latencyMs: 3)
@@ -390,7 +660,7 @@ extension TestRunner {
                 f.store.updateRetention(limit: 1, keepRecordings: 0)
                 let entered = Signal()
                 let release = Signal()
-                let pipe = f.pipeline(asr: TestASR(text: "第一条")) { _, _, _, _ in
+                let pipe = f.pipeline(asr: TestASR(text: "第一条")) { _, _, _, _, _ in
                     await entered.signal()
                     await release.wait()
                     if fails { throw URLError(.timedOut) }
@@ -424,7 +694,7 @@ extension TestRunner {
             for fallback in [true, false] {
                 var f = try RecordingFixture(root)
                 f.config.fallbackToRawOnPolishError = fallback
-                let pipe = f.pipeline { _, _, _, _ in throw URLError(.timedOut) }
+                let pipe = f.pipeline { _, _, _, _, _ in throw URLError(.timedOut) }
                 try await f.record(pipe)
                 if fallback {
                     let result = try await pipe.finishAndPolish()
@@ -564,7 +834,7 @@ extension TestRunner {
         await runTest("pipelineHistoryFailureStopsPolishAndPrune") {
             let f = try RecordingFixture(root)
             let called = Flag()
-            let pipe = f.pipeline { _, _, _, _ in
+            let pipe = f.pipeline { _, _, _, _, _ in
                 called.set()
                 return PolishResult(text: "不应调用", latencyMs: 0)
             }
@@ -580,7 +850,7 @@ extension TestRunner {
 
         await runTest("pipelineCompletionSaveFailureIsNotPolishFailure") {
             let f = try RecordingFixture(root)
-            let pipe = f.pipeline { _, _, _, _ in
+            let pipe = f.pipeline { _, _, _, _, _ in
                 try FileManager.default.moveItem(at: f.file, to: f.file.appendingPathExtension("backup"))
                 try FileManager.default.createDirectory(at: f.file, withIntermediateDirectories: false)
                 return PolishResult(text: "成功", latencyMs: 1)
@@ -658,7 +928,7 @@ extension TestRunner {
                     try f.store.upsert(original)
                     let before = try Data(contentsOf: f.file)
                     let called = Flag()
-                    let pipe = f.pipeline { raw, _, _, _ in
+                    let pipe = f.pipeline { raw, _, _, _, _ in
                         called.set()
                         return PolishResult(text: raw, latencyMs: 0, skipped: true)
                     }
@@ -674,7 +944,7 @@ extension TestRunner {
         await runTest("retryWithoutUsableSourceDoesNotModifyHistory") {
             let f = try RecordingFixture(root)
             let called = Flag()
-            let pipe = f.pipeline { _, _, _, _ in
+            let pipe = f.pipeline { _, _, _, _, _ in
                 called.set()
                 return PolishResult(text: "意外调用", latencyMs: 1)
             }
@@ -694,8 +964,8 @@ extension TestRunner {
             let factory: PolisherFactory = { config, vocab in
                 let http = FixedHTTP(body: #"{"choices":[{"message":{"content":"真正整理稿"},"finish_reason":"stop"}]}"#)
                 let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: http)
-                return { raw, app, history, progress in
-                    try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history, onProgress: progress)
+                return { raw, app, history, mode, progress in
+                    try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history, mode: mode, onProgress: progress)
                 }
             }
             let pipe = RecordingPipeline(config: f.config, historyStore: f.store,
@@ -715,7 +985,7 @@ extension TestRunner {
                 """)
             let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture", minCharsToPolish: 0),
                                                    vocab: Vocab(), transport: http)
-            let failing = f.pipeline { raw, _, _, _ in try await polisher.polish(rawTranscript: raw) }
+            let failing = f.pipeline { raw, _, _, mode, _ in try await polisher.polish(rawTranscript: raw, mode: mode) }
             try await f.record(failing)
             let result = try await failing.finishAndPolish()
             try expect(result?.usedRawFallback == true && result?.textToOutput == "离线", "partial output escaped")
@@ -738,7 +1008,7 @@ extension TestRunner {
                 asrFactory: { _, _, _, _ in TestASR() }, polisherFactory: { config, vocab in
                     let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab,
                                                            transport: FixedHTTP(status: 400, body: "invalid"))
-                    return { raw, _, _, _ in try await polisher.polish(rawTranscript: raw) }
+                    return { raw, _, _, mode, _ in try await polisher.polish(rawTranscript: raw, mode: mode) }
                 })
             try await f.record(pipe)
             _ = try await pipe.finishAndPolish()
@@ -809,7 +1079,7 @@ extension TestRunner {
 
         await runTest("retryFromRawSnapshotRacingPassThroughKeepsPromotedPath") {
             let f = try RecordingFixture(root, keep: 1)
-            let failed = f.pipeline { _, _, _, _ in throw CancellationError() }
+            let failed = f.pipeline { _, _, _, _, _ in throw CancellationError() }
             try await f.record(failed)
             _ = try await expectedFailure { try await failed.finishAndPolish() }
             let draft = try f.diskEntry()
@@ -827,7 +1097,7 @@ extension TestRunner {
         await runTest("retryLateFailureCancellationOrSuccessCannotReplaceNewerResult") {
             for outcome in ["cancel", "fail", "success"] {
                 let f = try RecordingFixture(root, keep: 1)
-                let failed = f.pipeline { _, _, _, _ in throw URLError(.timedOut) }
+                let failed = f.pipeline { _, _, _, _, _ in throw URLError(.timedOut) }
                 try await f.record(failed)
                 _ = try await failed.finishAndPolish()
                 let draft = try f.diskEntry()
@@ -836,7 +1106,7 @@ extension TestRunner {
                 defer { Task { await gate.open() } }
                 let task = Task {
                     try await RecordingPipeline.retryPolish(entry: draft, config: f.config, historyStore: f.store,
-                        polisherFactory: { _, _ in { _, _, _, _ in
+                        polisherFactory: { _, _ in { _, _, _, _, _ in
                             await gate.wait()
                             if outcome == "fail" { throw URLError(.timedOut) }
                             return PolishResult(text: "过期重试", latencyMs: 20)
@@ -846,7 +1116,7 @@ extension TestRunner {
                 if outcome == "cancel" { task.cancel() }
                 let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
                 let winner = try await RecordingPipeline.retryPolish(entry: draft, config: f.config, historyStore: other,
-                    polisherFactory: { _, _ in { _, _, _, _ in PolishResult(text: "成功稿 B", latencyMs: 4) } })
+                    polisherFactory: { _, _ in { _, _, _, _, _ in PolishResult(text: "成功稿 B", latencyMs: 4) } })
                 try expect(winner.audioPath == f.recordings.appendingPathComponent(draft.id + ".wav").path,
                            "successful retry did not promote WAV")
                 try f.verifyAudio(winner)
@@ -870,7 +1140,7 @@ extension TestRunner {
             try f.store.upsert(existing)
             let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings, limit: 1)
             let fresh = try await RecordingPipeline.retryPolish(entry: existing, config: f.config, historyStore: other,
-                polisherFactory: { _, _ in { _, _, _, _ in PolishResult(text: "新整理稿", latencyMs: 13) } })
+                polisherFactory: { _, _ in { _, _, _, _, _ in PolishResult(text: "新整理稿", latencyMs: 13) } })
             let stale = try await f.pipeline().retryPolish(entry: existing)
             try expect(fresh.preferredText == "新整理稿" && stale.preferredText == fresh.preferredText,
                        "stale success overwrote newer completed entry")
@@ -889,7 +1159,7 @@ extension TestRunner {
                 try await RecordingPipeline.retryPolish(
                     entry: original, config: f.config, historyStore: f.store,
                     polisherFactory: { _, _ in
-                        { _, _, _, _ in
+                        { _, _, _, _, _ in
                             withUnsafeCurrentTask { $0?.cancel() }
                             return PolishResult(text: "迟到的结果", latencyMs: 3)
                         }
@@ -912,7 +1182,7 @@ extension TestRunner {
                         try await RecordingPipeline.retryPolish(
                             entry: original, config: f.config, historyStore: f.store,
                             polisherFactory: { _, _ in
-                                { _, _, _, _ in
+                                { _, _, _, _, _ in
                                     if cancelled { throw CancellationError() }
                                     throw URLError(.timedOut)
                                 }

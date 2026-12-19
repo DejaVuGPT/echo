@@ -1,11 +1,13 @@
 """Offline integration checks for the locally built echo-cli. Run swift build --product echo-cli first."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +34,85 @@ class CLITests(unittest.TestCase):
     def invoke(self, *args):
         (self.config_dir / "config.json").write_text(json.dumps(self.config))
         return subprocess.run([self.cli, *args], env=self.env, text=True, capture_output=True, timeout=10)
+
+    def test_translate_replay_flag_conflict_precedes_all_io(self):
+        absent = self.root / "not-created"
+        sample = self.root / "not-read.wav"
+        env = dict(self.env, ECHO_CONFIG_DIR=str(absent))
+        for flags in [("--translate", "--no-polish"), ("--no-polish", "--translate", "--save-history")]:
+            result = subprocess.run([self.cli, "replay", *flags, sample], env=env,
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--translate 与 --no-polish", result.stderr)
+            self.assertFalse(absent.exists())
+            self.assertFalse(sample.exists())
+            self.assertFalse(list(self.root.glob("echo-replay-*")))
+
+    def test_translation_checks_readiness_before_audio_or_network(self):
+        for enabled, hint in [(False, "llm.enabled"), (True, "llm.apiKey")]:
+            self.config["llm"] = {"enabled": enabled, "apiKeyEnv": "OLLAMA_API_KEY",
+                                  "baseUrl": "invalid-scheme:offline"}
+            for command, source in [("polish", "好"), ("replay", self.root / "unread.pcm")]:
+                with self.subTest(enabled=enabled, command=command):
+                    result = self.invoke(command, "--translate", source)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(hint, result.stderr)
+                    self.assertNotIn("结果", result.stdout)
+                    self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
+                    self.assertFalse(list(self.root.glob("echo-replay-*")))
+        self.assertEqual(self.invoke("polish", "--translate", "--unknown", "好").returncode, 2)
+        self.assertEqual(self.invoke("polish", "--translate", "--app").returncode, 2)
+
+    def invoke_local_translation(self, status, payload, *args):
+        requests = []
+        response = json.dumps(payload).encode()
+
+        class Fixture(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+            self.env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            self.config["llm"] = {"apiKey": "local-fixture", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1"}
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = self.invoke("polish", "--translate", *args)
+            finally:
+                server.shutdown()
+                thread.join()
+        return result, requests
+
+    def test_polish_translate_one_character_uses_one_local_request(self):
+        payload = {"choices": [{"message": {"content": "OK."}, "finish_reason": "stop"}]}
+        result, requests = self.invoke_local_translation(200, payload, "--app", "Echo", "好")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("OK.", result.stdout)
+        self.assertNotIn("local-fixture", result.stdout + result.stderr)
+        self.assertEqual(len(requests), 1)
+        system, user = requests[0]["messages"]
+        self.assertIn("英文直译", system["content"])
+        self.assertIn("Echo", user["content"])
+        self.assertIn("<transcript>\n好\n</transcript>", user["content"])
+
+    def test_translate_single_h_redacts_http_400_url_before_masking(self):
+        payload = {"error": {"message": "invalid https://alice:private@api.invalid/v1?marker=xyz#frag local-fixture"}}
+        result, requests = self.invoke_local_translation(400, payload, "h")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(requests), 1)
+        self.assertIn("<transcript>\nh\n</transcript>", requests[0]["messages"][1]["content"])
+        self.assertIn("HTTP 400", result.stderr)
+        self.assertIn("api.invalid", result.stderr)
+        for secret in ("alice", "private", "marker", "xyz", "frag", "local-fixture", "@", "?", "#"):
+            self.assertFalse(secret in result.stdout + result.stderr, "CLI leaked part of an upstream credential or URL")
 
     def test_replay_requires_explicit_save(self):
         sample = self.root / "sample.pcm"
@@ -86,6 +167,33 @@ class CLITests(unittest.TestCase):
         self.assertNotIn("?model=", result.stdout)
         self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
 
+    def test_doctor_reports_independent_hotkeys_and_translation_readiness(self):
+        self.config = {"hotkey": {"key": "E", "modifiers": ["ALT"]},
+                       "llm": {"enabled": False, "apiKey": "local-fixture"}}
+        default = self.invoke("doctor")
+        self.assertEqual(default.returncode, 0)
+        self.assertIn("主热键：已启用 Option+E", default.stdout)
+        self.assertIn("翻译热键：已启用 Option+Shift+E", default.stdout)
+        self.assertIn("llm.enabled", default.stdout)
+        self.assertNotIn("local-fixture", default.stdout + default.stderr)
+        self.config["llm"]["enabled"] = True
+        for key, expected in [(None, "已关闭"), ({"key": "R"}, "已启用 Option+Shift+R"),
+                              ({"modifiers": ["option", "alt"]}, "与主热键冲突"),
+                              ({"key": "local-fixture"}, "无效"), ({"modifiers": []}, "无效")]:
+            with self.subTest(expected=expected):
+                self.config["translateHotkey"] = key
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("主热键：已启用 Option+E", result.stdout)
+                self.assertIn("翻译热键：" + expected, result.stdout)
+                self.assertIn("英文翻译：已就绪", result.stdout)
+                self.assertNotIn("local-fixture", result.stdout + result.stderr)
+        self.config = {"hotkey": {"key": "bogus"}}
+        result = self.invoke("doctor")
+        self.assertIn("主热键：无效", result.stdout)
+        self.assertIn("翻译热键：已启用 Option+Shift+E", result.stdout)
+        self.assertIn("llm.apiKey", result.stdout)
+
     def test_doctor_redacts_path_credentials(self):
         self.config["llm"]["apiKey"] = "llm-offline-value"
         for path in ("sk-secret123456", "llm-offline-value"):
@@ -108,6 +216,28 @@ class CLITests(unittest.TestCase):
         self.assertIn("https://llm.invalid/v1", result.stdout)
         for secret in ("user:pass", "xxx", "yyy", "xyz", "#frag", "offline-fixture"):
             self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_history_mode_badges_are_read_only(self):
+        history = self.config_dir / "history/entries.jsonl"
+        history.parent.mkdir()
+        rows = [
+            ("completed", "translate_to_english", "Hello", "[EN] Hello"),
+            ("polish_failed", "translate_to_english", None, "[翻译失败] 原文"),
+            ("raw_saved", "translate_to_english", None, "[待翻译] 原文"),
+            ("completed", "future", "Draft", "[未知模式] Draft"),
+            ("polish_failed", "polish", None, "[未润色] 原文"),
+        ]
+        history.write_text("".join(json.dumps({
+            "id": str(i), "createdAt": f"2026-01-01T00:00:0{i}Z", "durationSeconds": 1,
+            "rawText": "原文", "polishedText": text, "status": status, "outputMode": mode,
+        }) + "\n" for i, (status, mode, text, _) in enumerate(rows)))
+        before = history.read_bytes()
+        for flags in [(), ("--all",)]:
+            result = self.invoke("history", *flags)
+            self.assertEqual(result.returncode, 0)
+            for _, _, _, expected in rows:
+                self.assertIn(expected, result.stdout)
+            self.assertEqual(history.read_bytes(), before)
 
     def test_history_truncates_by_default_and_supports_all(self):
         history_dir = self.config_dir / "history"

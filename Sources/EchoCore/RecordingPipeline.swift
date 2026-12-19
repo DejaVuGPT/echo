@@ -4,6 +4,7 @@ public enum PipelineStage: Sendable, Equatable {
     case finalizingASR(liveChars: Int)
     case rawSaved(entry: HistoryEntry)
     case polishing(PolishProgress)
+    case translating(PolishProgress)
 }
 
 public struct PipelineCompletion: Sendable {
@@ -24,6 +25,13 @@ package enum PipelineFailure: LocalizedError {
     case alreadyRecording
     case polishDisabled
     case polishSkipped
+    case translationDisabled
+    case translationMissingKey
+    case translationSkipped
+    case emptyTranslation
+    case noTranslationSource
+    case historyUpdatedByOtherMode
+    case unknownOutputMode
     case asrFailed(String)
     case history(Error)
 
@@ -32,6 +40,13 @@ package enum PipelineFailure: LocalizedError {
         case .alreadyRecording: return "录音尚未结束"
         case .polishDisabled: return "未启用润色功能"
         case .polishSkipped: return "已跳过润色，未修改历史记录"
+        case .translationDisabled: return "英文翻译需要启用 LLM，请设置 llm.enabled=true"
+        case .translationMissingKey: return "英文翻译需要 LLM Key，请填写 llm.apiKey 或配置对应环境变量"
+        case .translationSkipped: return "英文翻译已跳过，未输出译文"
+        case .emptyTranslation: return "未收到有效英文译文，未输出"
+        case .noTranslationSource: return "没有可翻译的识别原文"
+        case .historyUpdatedByOtherMode: return "历史记录已被其他模式更新，未输出"
+        case .unknownOutputMode: return "未知的历史输出模式，无法重试"
         case .asrFailed(let reason): return reason
         case .history(let error): return "历史写入失败：\(error.localizedDescription)"
         }
@@ -61,7 +76,7 @@ private actor ASRCleanup {
 }
 
 package typealias PolishHandler = @Sendable (
-    String, String?, String?, (@Sendable (PolishProgress) -> Void)?
+    String, String?, String?, OutputMode, (@Sendable (PolishProgress) -> Void)?
 ) async throws -> PolishResult
 
 package typealias ASRFactory = @Sendable (
@@ -101,7 +116,7 @@ private final class ActiveWAV: @unchecked Sendable {
     }
 }
 
-/// Manages one recording -> realtime ASR -> raw persistence -> LLM polish lifecycle.
+/// Manages one recording -> realtime ASR -> raw persistence -> optional LLM processing lifecycle.
 public actor RecordingPipeline {
     private let config: EchoConfig
     private let historyStore: HistoryStore
@@ -140,8 +155,9 @@ public actor RecordingPipeline {
 
     private static let defaultPolisherFactory: PolisherFactory = { config, vocab in
         let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab)
-        return { raw, app, history, progress in
-            try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history, onProgress: progress)
+        return { raw, app, history, mode, progress in
+            try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
+                                      mode: mode, onProgress: progress)
         }
     }
 
@@ -165,8 +181,9 @@ public actor RecordingPipeline {
         self.onLog = onLog
     }
 
-    public func start(activeApp: String?) async throws {
+    public func start(activeApp: String?, outputMode: OutputMode = .polish) async throws {
         guard asrClient == nil else { throw PipelineFailure.alreadyRecording }
+        if outputMode == .translateToEnglish, let error = config.llm.translationReadinessError() { throw error }
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         self.currentVocab = vocab
         self.currentActiveApp = activeApp
@@ -268,13 +285,16 @@ public actor RecordingPipeline {
 
     public func finishAndPolish(
         skipPolish: Bool = false,
+        outputMode: OutputMode = .polish,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
-        try await finishAndPolish(skipPolish: skipPolish, captureInterrupted: false, onStage: onStage)
+        try await finishAndPolish(skipPolish: skipPolish, outputMode: outputMode,
+                                  captureInterrupted: false, onStage: onStage)
     }
 
     package func finishAndPolish(
         skipPolish: Bool = false,
+        outputMode: OutputMode = .polish,
         captureInterrupted: Bool,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
@@ -294,7 +314,7 @@ public actor RecordingPipeline {
         let cleanup = ASRCleanup()
         var entry = HistoryEntry(
             id: currentEntryID, createdAt: startedAt ?? Date(), durationSeconds: writer.durationSeconds,
-            activeApp: currentActiveApp, rawText: "", audioPath: audioPath
+            activeApp: currentActiveApp, rawText: "", audioPath: audioPath, outputMode: outputMode
         )
         if switchedApp { entry.disableRecentHistory = true }
         entry.audioWarning = closeFailure?.localizedDescription
@@ -362,26 +382,31 @@ public actor RecordingPipeline {
         if let closeFailure { throw closeFailure }
         try Task.checkCancellation()
 
+        // Keep the warning and the pending draft, but never offer Chinese as translated output.
+        if captureInterrupted && outputMode == .translateToEnglish {
+            return PipelineCompletion(entry: rawSavedEntry, textToOutput: "", usedRawFallback: false)
+        }
+
         let polished: PolishResult
-        if captureInterrupted || skipPolish || !config.llm.enabled {
+        if outputMode == .polish && (captureInterrupted || skipPolish || !config.llm.enabled) {
             polished = PolishResult(text: raw, latencyMs: 0, skipped: true)
         } else {
-            // Matching display names alone cannot establish identity after a PID change.
-            let recentHistory = entry.disableRecentHistory == true ? nil : RecentHistoryContext.build(
-                rawTranscript: raw, activeApp: entry.activeApp,
-                entries: historyStore.recent(limit: 20), excludeEntryID: currentEntryID
-            )
-            let polish = polisherFactory(config.llm, currentVocab)
             do {
-                polished = try await polish(raw, entry.activeApp, recentHistory) { progress in
-                    onStage?(.polishing(progress))
+                guard !skipPolish else { throw PipelineFailure.translationSkipped }
+                polished = try await Self.process(
+                    entry, mode: outputMode, llm: config.llm, vocab: currentVocab,
+                    recentHistory: Self.recentHistory(for: entry, in: historyStore),
+                    polisherFactory: polisherFactory
+                ) { progress in
+                    onStage?(outputMode == .translateToEnglish ? .translating(progress) : .polishing(progress))
                 }
             } catch {
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
                 entry.status = .polishFailed
                 entry.errorMessage = error.localizedDescription
                 entry = try persist(entry, replacing: rawSavedEntry)
-                guard config.fallbackToRawOnPolishError else { throw error }
+                try Self.checkWinner(entry, mode: outputMode, allowFailure: true)
+                guard outputMode == .polish && config.fallbackToRawOnPolishError else { throw error }
                 return PipelineCompletion(entry: entry, textToOutput: entry.preferredText, usedRawFallback: !entry.hasPolishedText)
             }
         }
@@ -391,9 +416,80 @@ public actor RecordingPipeline {
         entry.polishLatencyMs = polished.skipped ? nil : polished.latencyMs
         entry.status = .completed
         entry = try persist(entry, replacing: rawSavedEntry)
+        try Self.checkWinner(entry, mode: outputMode)
         return PipelineCompletion(
             entry: entry, textToOutput: entry.preferredText, usedRawFallback: false, chunkCount: polished.chunkCount
         )
+    }
+
+    // commit can return a different writer's winning snapshot, including on the fallback path.
+    private static func checkWinner(_ entry: HistoryEntry, mode: OutputMode, allowFailure: Bool = false) throws {
+        try Task.checkCancellation()
+        guard entry.effectiveOutputMode == mode else { throw PipelineFailure.historyUpdatedByOtherMode }
+        if allowFailure && entry.status == .polishFailed { return }
+        guard entry.status == .completed, mode == .polish || entry.hasPolishedText else {
+            throw PipelineFailure.historyUpdatedByOtherMode
+        }
+    }
+
+    private static func recentHistory(for entry: HistoryEntry, in store: HistoryStore, now: Date = Date()) -> String? {
+        // Matching display names alone cannot establish identity after a PID change.
+        guard entry.effectiveOutputMode == .polish, entry.disableRecentHistory != true else { return nil }
+        return RecentHistoryContext.build(
+            rawTranscript: entry.rawText, activeApp: entry.activeApp, entries: store.recent(limit: 20),
+            now: now, excludeEntryID: entry.id
+        )
+    }
+
+    /// The only LLM invocation for recording, retry and read-only translation. No store or WAV access.
+    private static func process(
+        _ entry: HistoryEntry, mode: OutputMode, llm: LLMConfig, vocab: Vocab, recentHistory: String?,
+        polisherFactory: PolisherFactory, onProgress: (@Sendable (PolishProgress) -> Void)?
+    ) async throws -> PolishResult {
+        try Task.checkCancellation()
+        if mode == .translateToEnglish {
+            if let error = llm.translationReadinessError() { throw error }
+            guard entry.hasUsableTranscript else { throw PipelineFailure.noTranslationSource }
+        }
+        let polish = polisherFactory(llm, vocab)
+        let result: PolishResult
+        do {
+            result = try await polish(entry.rawText, entry.activeApp, mode == .polish ? recentHistory : nil, mode, onProgress)
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
+        try Task.checkCancellation()
+        if mode == .translateToEnglish {
+            guard !result.skipped else { throw PipelineFailure.translationSkipped }
+            guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw PipelineFailure.emptyTranslation
+            }
+        }
+        return result
+    }
+
+    package func translateEntry(
+        _ entry: HistoryEntry, onProgress: (@Sendable (PolishProgress) -> Void)? = nil
+    ) async throws -> String {
+        try await Self.translateEntry(entry: entry, config: config, onProgress: onProgress, polisherFactory: polisherFactory)
+    }
+
+    public static func translateEntry(
+        entry: HistoryEntry, config: EchoConfig, onProgress: (@Sendable (PolishProgress) -> Void)? = nil
+    ) async throws -> String {
+        try await translateEntry(entry: entry, config: config, onProgress: onProgress, polisherFactory: defaultPolisherFactory)
+    }
+
+    package static func translateEntry(
+        entry: HistoryEntry, config: EchoConfig, onProgress: (@Sendable (PolishProgress) -> Void)? = nil,
+        polisherFactory: PolisherFactory
+    ) async throws -> String {
+        try Task.checkCancellation()
+        return try await process(
+            entry, mode: .translateToEnglish, llm: config.llm, vocab: Vocab.load(from: config.resolvedVocabURL),
+            recentHistory: nil, polisherFactory: polisherFactory, onProgress: onProgress
+        ).text
     }
 
     /// Reuse this session's config, history and polisher without starting capture or ASR.
@@ -427,33 +523,34 @@ public actor RecordingPipeline {
         polisherFactory: PolisherFactory
     ) async throws -> HistoryEntry {
         try Task.checkCancellation()
-        guard config.llm.enabled else { throw PipelineFailure.polishDisabled }
-        guard entry.status != .asrFailed, !entry.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw PipelineFailure.polishSkipped
+        guard let mode = entry.effectiveOutputMode else { throw PipelineFailure.unknownOutputMode }
+        switch mode {
+        case .polish:
+            guard config.llm.enabled else { throw PipelineFailure.polishDisabled }
+        case .translateToEnglish:
+            // An unavailable manual action is not a new attempt; preserve the previous diagnostic.
+            if let error = config.llm.translationReadinessError() { throw error }
         }
-        let vocab = Vocab.load(from: config.resolvedVocabURL)
-        let recentHistory = entry.disableRecentHistory == true ? nil : RecentHistoryContext.build(
-            rawTranscript: entry.rawText,
-            activeApp: entry.activeApp,
-            entries: historyStore.recent(limit: 20),
-            now: entry.createdAt,
-            excludeEntryID: entry.id
-        )
+        guard entry.hasUsableTranscript else {
+            throw mode == .translateToEnglish ? PipelineFailure.noTranslationSource : PipelineFailure.polishSkipped
+        }
         var llm = config.llm
         llm.minCharsToPolish = 0 // The short-utterance threshold only applies to automatic polishing.
-        let polish = polisherFactory(llm, vocab)
         var updated = entry
         let result: PolishResult
         do {
-            try Task.checkCancellation()
-            result = try await polish(entry.rawText, entry.activeApp, recentHistory, onProgress)
-            try Task.checkCancellation()
+            result = try await process(
+                entry, mode: mode, llm: llm, vocab: Vocab.load(from: config.resolvedVocabURL),
+                recentHistory: recentHistory(for: entry, in: historyStore, now: entry.createdAt),
+                polisherFactory: polisherFactory, onProgress: onProgress
+            )
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if !entry.hasPolishedText {
                 updated.status = .polishFailed
                 updated.errorMessage = error.localizedDescription
-                try historyStore.commit(updated, replacing: entry)
+                let saved = try historyStore.commit(updated, replacing: entry)
+                try checkWinner(saved, mode: mode, allowFailure: true)
             }
             throw error
         }
@@ -464,6 +561,8 @@ public actor RecordingPipeline {
         updated.polishLatencyMs = result.latencyMs
         updated.status = .completed
         updated.errorMessage = entry.audioWarning ?? entry.asrWarning
-        return try historyStore.commit(updated, replacing: entry)
+        let saved = try historyStore.commit(updated, replacing: entry)
+        try checkWinner(saved, mode: mode)
+        return saved
     }
 }

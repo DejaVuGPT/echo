@@ -52,6 +52,104 @@ extension TestRunner {
             try expect(other.key == .return && other.modifiers == [.command], "alias was not deduplicated")
         }
 
+        await runTest("translationHotkeyDefaultsNullAndRoundTrip") {
+            let url = root.appendingPathComponent("translation-config.json")
+            let standard = HotkeyConfig(key: "e", modifiers: ["option", "shift"])
+            let cases: [(String, HotkeyConfig?)] = [
+                ("{}", standard),
+                (#"{"translateHotkey":null}"#, nil),
+                (#"{"translateHotkey":{}}"#, standard),
+                (#"{"translateHotkey":{"key":"r"}}"#, HotkeyConfig(key: "r", modifiers: standard.modifiers)),
+                (#"{"translateHotkey":{"modifiers":["cmd"]}}"#, HotkeyConfig(key: "e", modifiers: ["cmd"]))
+            ]
+            for (json, expected) in cases {
+                try Data(json.utf8).write(to: url)
+                var config = try ConfigLoader.load(from: url)
+                try expect(config.translateHotkey == expected && config.hotkey == HotkeyConfig(), "mixed shortcut defaults")
+                config.muteBackgroundAudio.toggle()
+                try ConfigLoader.save(config, to: url)
+                if expected == nil {
+                    let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+                    try expect(object?["translateHotkey"] is NSNull, "disabled shortcut was omitted")
+                }
+                try expect(try ConfigLoader.load(from: url) == config, "saving mute setting changed shortcuts")
+            }
+            for value in ["false", "[]", "42", #"{"key":42}"#, #"{"modifiers":"shift"}"#] {
+                let data = Data(#"{"translateHotkey":\#(value)}"#.utf8)
+                do {
+                    _ = try JSONDecoder().decode(EchoConfig.self, from: data)
+                    throw TestFailure(description: "ignored malformed translation shortcut")
+                } catch DecodingError.typeMismatch {}
+            }
+        }
+
+        await runTest("dualHotkeyValidationPreservesIndependentRoles") {
+            let legacy = #"{"hotkey":{"key":"E","modifiers":["SHIFT","alt","option"]}}"#
+            let config = try JSONDecoder().decode(EchoConfig.self, from: Data(legacy.utf8))
+            let conflict = ValidatedHotkeys(config)
+            try expect(conflict.primaryError == nil && conflict.target.primary?.displayName == "Option+Shift+E",
+                       "legacy primary lost priority")
+            try expect(conflict.target.translate == nil && conflict.translateError == .translationConflict &&
+                       conflict.translateError?.localizedDescription.contains("翻译热键与主热键相同") == true,
+                       "aliases or order hid a conflict")
+            let disabled = ValidatedHotkeys(EchoConfig(translateHotkey: nil))
+            try expect(disabled.target.translate == nil && disabled.translateError == nil, "disabled shortcut flagged")
+            let badPrimary = ValidatedHotkeys(EchoConfig(hotkey: HotkeyConfig(key: "bad")))
+            try expect(badPrimary.primaryError == .invalidKey("bad") && badPrimary.target.primary == nil &&
+                       badPrimary.target.translate?.displayName == "Option+Shift+E", "invalid primary blocked translation")
+            let badTranslation = ValidatedHotkeys(EchoConfig(translateHotkey: HotkeyConfig(modifiers: [])))
+            try expect(badTranslation.translateError == .missingModifiers && badTranslation.target.translate == nil &&
+                       badTranslation.target.primary?.displayName == "Option+E", "invalid translation blocked primary")
+        }
+
+        await runTest("firstPhysicalPressUsesPostReloadRegistrations") {
+            let a = try NormalizedHotkey(HotkeyConfig())
+            let b = try NormalizedHotkey(.translationDefault)
+            let c = try NormalizedHotkey(HotkeyConfig(key: "r"))
+            let alias = try NormalizedHotkey(HotkeyConfig(key: "E", modifiers: ["SHIFT", "alt"]))
+            let swapped: HotkeyPair = (b, a)
+            try expect(resolveHotkeyOutputMode(for: a, in: swapped, defaultOutputMode: .polish) == .translateToEnglish,
+                       "old primary ignored its new translation role")
+            try expect(resolveHotkeyOutputMode(for: alias, in: swapped, defaultOutputMode: .polish) == .polish,
+                       "old translation shortcut ignored its new primary role")
+            try expect(resolveHotkeyOutputMode(for: b, in: swapped, defaultOutputMode: .translateToEnglish) == .translateToEnglish,
+                       "new primary ignored the in-memory English default")
+            let disabled = ValidatedHotkeys(EchoConfig(translateHotkey: nil)).target
+            try expect(resolveHotkeyOutputMode(for: b, in: disabled, defaultOutputMode: .translateToEnglish) == nil,
+                       "disabled shortcut triggered one last session")
+            try expect(resolveHotkeyOutputMode(for: b, in: (a, c), defaultOutputMode: .polish) == nil &&
+                       resolveHotkeyOutputMode(for: a, in: (c, b), defaultOutputMode: .polish) == nil,
+                       "replaced physical shortcut still active")
+            try expect(resolveHotkeyOutputMode(for: a, in: (nil, nil), defaultOutputMode: .polish) == nil &&
+                       resolveHotkeyOutputMode(for: b, in: (nil, b), defaultOutputMode: .polish) == .translateToEnglish,
+                       "missing primary broke independent translation")
+        }
+
+        await runTest("dualHotkeyReloadOrdersTransfersAndSwapsRoles") {
+            let a = try NormalizedHotkey(HotkeyConfig())
+            let b = try NormalizedHotkey(.translationDefault)
+            let c = try NormalizedHotkey(HotkeyConfig(key: "r"))
+            let current: HotkeyPair = (a, b)
+            let cases: [(HotkeyPair, [HotkeyChange])] = [
+                ((a, b), []),
+                ((a, nil), [.unregister(.translateToEnglish)]),
+                ((c, b), [.register(.polish, c)]),
+                ((a, c), [.register(.translateToEnglish, c)]),
+                ((b, nil), [.unregister(.translateToEnglish), .register(.polish, b)]),
+                ((b, c), [.unregister(.translateToEnglish), .register(.polish, b), .register(.translateToEnglish, c)]),
+                ((c, a), [.unregister(.polish), .register(.polish, c), .register(.translateToEnglish, a)]),
+                ((b, a), [.swapRoles]),
+                ((a, a), [.unregister(.translateToEnglish)])
+            ]
+            for (target, expected) in cases {
+                try expect(HotkeyChange.plan(from: current, to: target) == expected, "wrong reload plan: \(target)")
+            }
+            try expect(HotkeyChange.plan(from: (a, nil), to: current) == [.register(.translateToEnglish, b)],
+                       "adding translation disturbed primary")
+            try expect(HotkeyChange.plan(from: (nil, b), to: current) == [.register(.polish, a)],
+                       "adding primary disturbed translation")
+        }
+
         await runTest("hotkeyRejectsInvalidCombinations") {
             let cases: [(HotkeyConfig, HotkeyValidationError, String)] = [
                 (HotkeyConfig(key: "invalid"), .invalidKey("invalid"), "无效的热键按键：invalid"),
@@ -144,6 +242,82 @@ extension TestRunner {
             try expect(LLMConfig(enabled: false).missingKeyWarning(environment: [:]) == nil, "warned when disabled")
         }
 
+        await runTest("translationReadinessChecksEnabledAndResolvedKey") {
+            let disabled = LLMConfig(enabled: false, apiKey: "fixture")
+            try expect(disabled.translationReadinessError(environment: [:])?.localizedDescription.contains("llm.enabled") == true,
+                       "a configured key bypassed disabled translation")
+            let env = LLMConfig(apiKey: " \n", apiKeyEnv: "FIXTURE")
+            try expect(env.translationReadinessError(environment: ["FIXTURE": " "])?.localizedDescription.contains("llm.apiKey") == true,
+                       "missing translation key not reported")
+            try expect(env.translationReadinessError(environment: ["FIXTURE": " env "]) == nil, "ignored environment")
+            try expect(LLMConfig(apiKey: " key ").translationReadinessError(environment: [:]) == nil, "ignored local key")
+        }
+
+        await runTest("historyBadgesAndActionsReflectActualContent") {
+            let cases: [(OutputMode?, HistoryStatus, String?, String, String?)] = [
+                (nil, .completed, "旧稿", "", "复制整理稿"),
+                (.polish, .completed, "整理稿", "", "复制整理稿"),
+                (.polish, .rawSaved, nil, "[仅原文]", "复制 ASR 原文"),
+                (.polish, .polishFailed, nil, "[未润色]", "复制 ASR 原文"),
+                (.translateToEnglish, .completed, "Hello", "[EN]", "复制英文译稿"),
+                (.translateToEnglish, .completed, " \n", "[待翻译]", "复制 ASR 原文"),
+                (.translateToEnglish, .rawSaved, nil, "[待翻译]", "复制 ASR 原文"),
+                (.translateToEnglish, .polishFailed, nil, "[翻译失败]", "复制 ASR 原文"),
+                (.translateToEnglish, .asrFailed, nil, "[识别失败]", nil)
+            ]
+            for (mode, status, text, badge, copy) in cases {
+                let entry = HistoryEntry(rawText: "你好", polishedText: text, status: status, outputMode: mode)
+                try expect(entry.historyBadge == badge && entry.primaryCopyTitle == copy, "badge or copy title mismatch")
+                let retry = mode == .translateToEnglish ? "重新翻译并复制" : "重新润色并复制"
+                try expect(entry.retryTitle == (status == .asrFailed ? nil : retry), "wrong retry action")
+                try expect(entry.canTranslateTemporarily == (status != .asrFailed), "incorrect temporary translation policy")
+            }
+            let empty = HistoryEntry(rawText: " \t\n")
+            try expect(!empty.canTranslateTemporarily && empty.retryTitle == nil, "blank source enables translation")
+            var warned = HistoryEntry(rawText: "原文", polishedText: "Draft", status: .completed, outputMode: .translateToEnglish)
+            warned.asrWarning = "识别不完整"
+            warned.audioWarning = "录音异常"
+            try expect(warned.historyBadges == "[录音文件异常] [转写可能不完整] [EN]", "mode hid recording warnings")
+            let clean = HistoryEntry(rawText: "原文", polishedText: "稿", status: .completed)
+            try expect(clean.historyBadges.isEmpty, "clean legacy record received a badge")
+            let future = try futureHistoryEntry()
+            try expect(future.effectiveOutputMode == nil && future.historyBadge == "[未知模式]" &&
+                       future.primaryCopyTitle == "复制处理稿" && future.retryTitle == nil, "unknown mode mislabeled")
+        }
+
+        await runTest("capsuleTitlesAndSameSessionProgressAreMonotone") {
+            let initial = PipelineStage.finalizingASR(liveChars: 0)
+            let live = PipelineStage.finalizingASR(liveChars: 5)
+            let saved = PipelineStage.rawSaved(entry: HistoryEntry(rawText: "口述"))
+            try expect(initial.statusTitle == "收尾识别中…" && live.statusTitle == "收尾识别中…（已识别 5 字）" &&
+                       saved.statusTitle == "原文已保存（2 字）", "incorrect ASR stage title")
+            try expect(initial.advancing(to: live) == live && live.advancing(to: initial) == live &&
+                       live.advancing(to: saved) == saved && saved.advancing(to: live) == saved, "ASR regressed")
+            func progress(_ chars: Int, _ done: Int = 0, chunks: Int = 3) -> PolishProgress {
+                PolishProgress(generatedChars: chars, totalSourceChars: 20, previewText: "",
+                               chunkCount: chunks, completedChunks: done)
+            }
+            try expect(PipelineStage.translating(progress(0, chunks: 1)).statusTitle == "翻译中…（共 20 字）" &&
+                       PipelineStage.translating(progress(30, chunks: 1)).statusTitle == "翻译中…（已生成 30 字符）",
+                       "translation compared English output length to source length")
+            try expect(PipelineStage.translating(progress(0)).statusTitle == "翻译中…（共 20 字·共 3 段）" &&
+                       PipelineStage.translating(progress(30, 2)).statusTitle == "翻译中…（已生成 30 字符·已完成 2/3 段）",
+                       "translation misreported concurrency")
+            try expect(PipelineStage.polishing(progress(0)).statusTitle == "整理中…（共 20 字·共 3 段）" &&
+                       PipelineStage.polishing(progress(8, 1)).statusTitle == "整理中 8/20 字·已完成 1/3 段",
+                       "wrong polish progress")
+            for make in [PipelineStage.polishing, PipelineStage.translating] {
+                let old = make(progress(10, 1))
+                let next = make(progress(11, 2))
+                try expect(saved.advancing(to: old) == old && old.advancing(to: next) == next, "valid update dropped")
+                for stale in [live, saved, make(progress(9, 2)), make(progress(12, 0))] {
+                    try expect(old.advancing(to: stale) == old, "late callback regressed progress")
+                }
+            }
+            let translating = PipelineStage.translating(progress(1))
+            try expect(translating.advancing(to: .polishing(progress(5))) == translating, "changed mode mid-session")
+        }
+
         await runTest("starterVocabIsPrivateAndDoesNotReplaceFiles") {
             let file = root.appendingPathComponent("starter.txt")
             try Vocab.ensureStarterFile(at: file)
@@ -157,6 +331,27 @@ extension TestRunner {
             try FileManager.default.createSymbolicLink(at: link, withDestinationURL: missing)
             try Vocab.ensureStarterFile(at: link)
             try expect(!FileManager.default.fileExists(atPath: missing.path), "starter followed a dangling symlink")
+        }
+
+        await runTest("httpSummaryMasksOnlyAfterFullURLAndCredentialRedaction") {
+            let url = "https://alice:private@api.invalid/v1?marker=xyz#frag"
+            let key = "fixture-hs/value"
+            for raw in ["h", "s", "/"] {
+                let body = "invalid \(url) \(key) sk-opaque \(raw) <transcript>hidden"
+                let summary = ErrorSanitizer.httpSummary(body, apiKey: key, transcript: raw)
+                let endpoint = "https://api.invalid/v1".replacingOccurrences(of: raw, with: "***")
+                try expect(summary == "invalid \(endpoint) *** *** ***", "URL, key, fence or transcript masking failed")
+                for secret in ["alice", "private", "marker", "xyz", "frag", "fixture-", "value", "opaque", "hidden"] {
+                    try expect(!summary.contains(secret), "single character broke redaction")
+                }
+            }
+            for transcript in [String(repeating: "口述  内容", count: 40), "打开 \(url) 再试", "链接 https://api.invalid/" + String(repeating: "a", count: 150)] {
+                let data = try JSONSerialization.data(withJSONObject: ["message": "invalid  \(transcript)   retry"])
+                let summary = ErrorSanitizer.httpSummary(String(decoding: data, as: UTF8.self), transcript: transcript)
+                try expect(summary == "invalid *** retry", "normalized or truncated before masking the entire transcript")
+            }
+            let expanded = ErrorSanitizer.httpSummary(String(repeating: "h", count: 50), transcript: "h")
+            try expect(expanded.count == 120 && expanded.hasSuffix("…"), "length limit must apply after masking")
         }
 
         await runTest("upstreamErrorURLsRedactedBeforeDisplay") {

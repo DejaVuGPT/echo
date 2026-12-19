@@ -191,7 +191,7 @@ extension TestRunner {
                 let client = SocketPlan(socket).client()
                 let pipe = RecordingPipeline(config: EchoConfig(), historyStore: store,
                     asrFactory: { _, _, _, _ in client },
-                    polisherFactory: { _, _ in { _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
+                    polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
                 try await pipe.start(activeApp: nil)
                 let pcm = Data([4, 0])
                 await pipe.appendAudio(pcm)

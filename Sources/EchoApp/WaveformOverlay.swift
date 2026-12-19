@@ -13,6 +13,8 @@ final class OverlayModel: ObservableObject {
     typealias Mode = OverlayMode
 
     @Published var mode: Mode = .hidden
+    @Published var outputMode: OutputMode = .polish
+    @Published var escapeRegistered = true
     @Published var elapsedText: String = "00:00"
     @Published private(set) var noAudioWarning = false
     @Published var audioWarning: String?
@@ -78,7 +80,15 @@ struct WaveformPillView: View {
     }
 
     private var recordingPill: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            if model.outputMode == .translateToEnglish {
+                Text("EN")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.white))
+                    .fixedSize()
+            }
             WaveformCanvasView(renderState: renderState)
 
             Text(model.elapsedText)
@@ -88,27 +98,15 @@ struct WaveformPillView: View {
                 .fixedSize(horizontal: true, vertical: false)
 
             if let warning = model.audioWarning {
-                Text(warning).font(.system(size: 11.5)).foregroundColor(.yellow)
+                Text(warning).font(.system(size: 11)).foregroundColor(.yellow)
+                    .lineLimit(2).minimumScaleFactor(0.85)
             } else if model.noAudioWarning {
-                HStack(spacing: 4) {
-                    Image(systemName: "mic.slash.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(.yellow)
-                    Text("未检测到声音，请检查麦克风")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.yellow.opacity(0.92))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
+                Label("未检测到声音", systemImage: "mic.slash.fill")
+                    .font(.system(size: 11)).foregroundColor(.yellow).fixedSize()
+                    .help("请检查麦克风")
             }
 
-            Button(action: { model.onCancel?() }) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
-                    .foregroundColor(.white.opacity(0.55))
-            }
-            .buttonStyle(.plain)
-            .help("取消本次录音 (Esc)")
+            cancelButton("取消本次录音")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -121,19 +119,18 @@ struct WaveformPillView: View {
                 .controlSize(.small)
                 .colorScheme(.dark)
 
-            Text(model.audioWarning ?? polishingStatusTitle)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(0.92))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-
-            Button(action: { model.onCancel?() }) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
-                    .foregroundColor(.white.opacity(0.55))
+            VStack(spacing: 2) {
+                Text(model.polishingStage?.statusTitle ?? "收尾识别中…")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                if let warning = model.audioWarning {
+                    Text(warning).font(.system(size: 11)).foregroundColor(.yellow)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
             }
-            .buttonStyle(.plain)
-            .help("取消转写或整理 (Esc)")
+
+            cancelButton(model.outputMode == .translateToEnglish ? "取消转写或翻译" : "取消转写或整理")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -148,33 +145,24 @@ struct WaveformPillView: View {
             Text(message)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(.white.opacity(0.92))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                .lineLimit(3)
+                .minimumScaleFactor(0.85)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 22)
         .padding(.vertical, 8)
         .background(pillBackground)
     }
 
-    private var polishingStatusTitle: String {
-        guard let stage = model.polishingStage else {
-            return "收尾识别中…"
+    private func cancelButton(_ title: String) -> some View {
+        Button(action: { model.onCancel?() }) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundColor(.white.opacity(0.65))
         }
-        switch stage {
-        case .finalizingASR(let liveChars):
-            if liveChars > 0 {
-                return "收尾识别中…（已识别 \(liveChars) 字）"
-            }
-            return "收尾识别中…"
-        case .rawSaved(let entry):
-            return "原文已保存（\(entry.rawText.count) 字）"
-        case .polishing(let p):
-            let chunkTag = p.chunkCount > 1 ? "·\(p.chunkCount)段并发" : ""
-            if p.generatedChars == 0 {
-                return "整理中…（共 \(p.totalSourceChars) 字\(chunkTag)）"
-            }
-            return "整理中 \(p.generatedChars)/\(p.totalSourceChars) 字\(chunkTag)"
-        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(title + (model.escapeRegistered ? " (Esc)" : ""))
     }
 
     private var pillBackground: some View {
@@ -223,9 +211,13 @@ final class WaveformOverlayController {
         frameTimer = nil
     }
 
-    func showRecording(bridge: AudioLevelBridge, startedAtUptimeNs: UInt64) {
+    func showRecording(
+        bridge: AudioLevelBridge, startedAtUptimeNs: UInt64, outputMode: OutputMode, escapeRegistered: Bool
+    ) {
         stopFrameDriver()
         hideWorkItem?.cancel()
+        model.outputMode = outputMode
+        model.escapeRegistered = escapeRegistered
         model.resetForRecording()
         activeBridge = bridge
         self.startedAtUptimeNs = startedAtUptimeNs
@@ -234,9 +226,11 @@ final class WaveformOverlayController {
         startFrameDriver()
     }
 
-    func showPolishing(initialStage: PipelineStage? = nil) {
+    func showPolishing(initialStage: PipelineStage, outputMode: OutputMode, escapeRegistered: Bool) {
         stopFrameDriver()
         hideWorkItem?.cancel()
+        model.outputMode = outputMode
+        model.escapeRegistered = escapeRegistered
         model.polishingStage = initialStage
         model.mode = .polishing
         presentPanel()
@@ -244,7 +238,7 @@ final class WaveformOverlayController {
 
     func updatePolishingStage(_ stage: PipelineStage) {
         guard model.mode == .polishing else { return }
-        model.polishingStage = stage
+        model.polishingStage = model.polishingStage?.advancing(to: stage) ?? stage
     }
 
     func showToast(_ message: String, isError: Bool = false, duration: Double = 2.2, source: ToastSource = .session) {
