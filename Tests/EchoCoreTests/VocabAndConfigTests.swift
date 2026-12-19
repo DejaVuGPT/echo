@@ -1,0 +1,154 @@
+import EchoCore
+import Foundation
+
+private func permissions(_ url: URL) throws -> Int? {
+    try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+}
+
+private func withConfigDirectory(_ url: URL, _ body: () throws -> Void) throws {
+    guard let previous = ProcessInfo.processInfo.environment["ECHO_CONFIG_DIR"] else {
+        throw TestFailure(description: "missing test config directory")
+    }
+    try expect(setenv("ECHO_CONFIG_DIR", url.path, 1) == 0, "cannot override config directory")
+    defer { setenv("ECHO_CONFIG_DIR", previous, 1) }
+    try expect(EchoPaths.configDirectory.path == url.path, "config override was not applied")
+    try body()
+}
+
+extension TestRunner {
+    func vocabAndConfigTests() async {
+        await runTest("vocabParsingAndProjections") {
+            let raw = """
+            # comment
+            // slash comment
+            Echo
+            WandaBot
+            echo
+            Wander Bot -> WandaBot
+            AntiGravity => Antigravity
+            i link → iLink
+            """
+            let vocab = Vocab.parse(raw)
+            try expect(vocab.terms == ["Echo", "WandaBot", "Antigravity", "iLink"], "unexpected terms: \(vocab.terms)")
+            try expect(vocab.mappings.count == 3, "expected 3 mappings")
+            try expect(vocab.mappings[0] == VocabMapping(wrong: "Wander Bot", right: "WandaBot"), "mapping mismatch")
+            try expect(vocab.asrCorpusText() == "Echo, WandaBot, Antigravity, iLink", "corpus mismatch")
+            try expect(vocab.asrCorpusText(maxChars: 14) == "Echo, WandaBot", "corpus maxChars cap failed")
+            try expect(vocab.llmPromptSection().contains("Wander Bot -> WandaBot"), "llm prompt missing mapping")
+        }
+
+        await runTest("configAPIKeyResolutionPrefersDirectOverEnv") {
+            let asrDirect = ASRConfig(apiKey: "direct-key", apiKeyEnv: "TEST_ASR_KEY")
+            try expect(asrDirect.resolvedAPIKey(environment: ["TEST_ASR_KEY": "env-key"]) == "direct-key", "direct key should win")
+
+            let asrEnv = ASRConfig(apiKey: "   ", apiKeyEnv: "TEST_ASR_KEY")
+            try expect(asrEnv.resolvedAPIKey(environment: ["TEST_ASR_KEY": "env-key"]) == "env-key", "env fallback failed")
+
+            let llmEnv = LLMConfig(apiKey: "", apiKeyEnv: "TEST_LLM_KEY")
+            try expect(llmEnv.resolvedAPIKey(environment: ["TEST_LLM_KEY": "llm-secret"]) == "llm-secret", "llm env fallback failed")
+        }
+
+        await runTest("legacyConfigDecodingBackwardsCompatibility") {
+            let legacyJSON = """
+            {
+              "asr": {
+                "provider": "dashscope-realtime",
+                "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
+                "model": "qwen3-asr-flash-realtime",
+                "apiKey": "",
+                "apiKeyEnv": "DASHSCOPE_API_KEY",
+                "vadThreshold": 0.2,
+                "vadSilenceMs": 800
+              },
+              "llm": {
+                "enabled": true,
+                "baseUrl": "https://ollama.com/v1",
+                "model": "deepseek-v4.1-flash",
+                "apiKey": "",
+                "apiKeyEnv": "OLLAMA_API_KEY",
+                "disableThinking": true,
+                "temperature": 0.1,
+                "timeoutSeconds": 120,
+                "minCharsToPolish": 4
+              },
+              "hotkey": { "key": "e", "modifiers": ["option"] },
+              "vocabPath": "~/.config/echo/vocab.txt",
+              "historyLimit": 20,
+              "keepAudioRecordings": 5,
+              "pasteRestoreDelayMs": 150,
+              "fallbackToRawOnPolishError": true
+            }
+            """
+            let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
+            try expect(decoded.interactionSounds == false, "interactionSounds should default to false")
+            try expect(decoded.muteBackgroundAudio == true, "muteBackgroundAudio should default to true")
+            try expect(decoded.llm.reasoningEffort == "none", "legacy disableThinking=true should default reasoningEffort to none")
+            try expect(decoded.llm.chunkPolishThresholdChars == 1200, "chunkPolishThresholdChars default mismatch")
+            try expect(decoded.llm.chunkTargetChars == 850, "chunkTargetChars default mismatch")
+            try expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
+        }
+
+        await runTest("vocabLoadExistingAndMissing") {
+            let url = root.appendingPathComponent("fixture.txt")
+            try expect(Vocab.load(from: url).isEmpty, "missing file should yield an empty vocab")
+            let raw = "Echo\n艾可 -> Echo\n"
+            try Data(raw.utf8).write(to: url)
+            try expect(Vocab.load(from: url) == Vocab.parse(raw), "vocab file did not round-trip")
+        }
+
+        await runTest("echoPathsOverrideAndPermissions") {
+            try withConfigDirectory(root.appendingPathComponent("paths")) {
+                let vocab = root.appendingPathComponent("paths/vocab.txt")
+                try expect(EchoConfig().vocabPath.isEmpty, "new configurations should follow the default")
+                try expect(EchoConfig().resolvedVocabURL == vocab, "empty vocab path escaped override")
+                let legacy = EchoConfig(vocabPath: "~/.config/echo/vocab.txt")
+                try expect(legacy.resolvedVocabURL == vocab, "legacy default escaped override")
+                let custom = root.appendingPathComponent("custom.txt")
+                try expect(EchoConfig(vocabPath: custom.path).resolvedVocabURL == custom, "custom path ignored")
+
+                let dirs = [EchoPaths.configDirectory, EchoPaths.historyDirectory, EchoPaths.recordingsDirectory]
+                try EchoPaths.ensureDirectories()
+                for dir in dirs {
+                    try expect(try permissions(dir) == 0o700, "new directory must be private")
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+                }
+                try EchoPaths.ensureDirectories()
+                for dir in dirs {
+                    try expect(try permissions(dir) == 0o700, "existing directory permissions not repaired")
+                }
+            }
+        }
+
+        await runTest("configFirstLoadAndSave") {
+            try withConfigDirectory(root.appendingPathComponent("first-load")) {
+                var config = try ConfigLoader.load()
+                try expect(config == EchoConfig(), "unexpected initial config")
+                try expect(try permissions(EchoPaths.configFile) == 0o600, "initial config must be private")
+                try expect(try permissions(EchoPaths.historyDirectory) == 0o700, "missing private history dir")
+                try expect(try permissions(EchoPaths.recordingsDirectory) == 0o700, "missing private recordings dir")
+                config.historyLimit = 42
+                try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: EchoPaths.configFile.path)
+                try ConfigLoader.save(config)
+                try expect(try ConfigLoader.load() == config, "updated config did not round-trip")
+                try expect(try permissions(EchoPaths.configFile) == 0o600, "saved config must be private")
+            }
+        }
+
+        await runTest("customConfigDoesNotCreateGlobalDirectories") {
+            let global = root.appendingPathComponent("unused")
+            try withConfigDirectory(global) {
+                let file = root.appendingPathComponent("external/nested/custom.json")
+                var config = try ConfigLoader.load(from: file)
+                try expect(config == EchoConfig(), "first custom load should create defaults")
+                try expect(try permissions(file) == 0o600, "private custom config expected")
+                let parent = file.deletingLastPathComponent()
+                try FileManager.default.setAttributes([.posixPermissions: 0o750], ofItemAtPath: parent.path)
+                config.historyLimit = 31
+                try ConfigLoader.save(config, to: file)
+                try expect(try ConfigLoader.load(from: file) == config, "custom save did not round-trip")
+                try expect(try permissions(parent) == 0o750, "changed external parent permissions")
+                try expect(!FileManager.default.fileExists(atPath: global.path), "custom path touched global directory")
+            }
+        }
+    }
+}

@@ -19,6 +19,26 @@ public struct PipelineCompletion: Sendable {
     }
 }
 
+package protocol RealtimeASRSession: Sendable {
+    var currentLiveCharCount: Int { get async }
+    func start() async throws
+    func sendAudioChunk(_ pcmChunk: Data) async
+    func finish(waitTimeoutSeconds: Double) async throws -> ASRResult
+    func cancel() async
+}
+
+extension DashScopeRealtimeASR: RealtimeASRSession {}
+
+package typealias PolishHandler = @Sendable (
+    String, String?, String?, (@Sendable (PolishProgress) -> Void)?
+) async throws -> PolishResult
+
+package typealias ASRFactory = @Sendable (
+    ASRConfig, String, (@Sendable (String) -> Void)?, (@Sendable (String) -> Void)?
+) -> any RealtimeASRSession
+
+package typealias PolisherFactory = @Sendable (LLMConfig, Vocab) -> PolishHandler
+
 /// Manages one recording -> realtime ASR -> raw persistence -> LLM polish lifecycle.
 public actor RecordingPipeline {
     private let config: EchoConfig
@@ -26,7 +46,11 @@ public actor RecordingPipeline {
     private let onLiveText: (@Sendable (String) -> Void)?
     private let onLog: (@Sendable (String) -> Void)?
 
-    private var asrClient: DashScopeRealtimeASR?
+    private let recordingsDirectory: URL
+    private let asrFactory: ASRFactory
+    private let polisherFactory: PolisherFactory
+
+    private var asrClient: (any RealtimeASRSession)?
     private var wavWriter: WAVWriter?
     private var currentVocab: Vocab = Vocab()
     private var currentActiveApp: String?
@@ -39,6 +63,33 @@ public actor RecordingPipeline {
         onLiveText: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
+        self.init(
+            config: config, historyStore: historyStore, recordingsDirectory: EchoPaths.recordingsDirectory,
+            onLiveText: onLiveText, onLog: onLog,
+            asrFactory: { DashScopeRealtimeASR(config: $0, corpusText: $1, onUpdate: $2, onLog: $3) },
+            polisherFactory: Self.defaultPolisherFactory
+        )
+    }
+
+    private static let defaultPolisherFactory: PolisherFactory = { config, vocab in
+        let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab)
+        return { raw, app, history, progress in
+            try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history, onProgress: progress)
+        }
+    }
+
+    package init(
+        config: EchoConfig,
+        historyStore: HistoryStore,
+        recordingsDirectory: URL,
+        onLiveText: (@Sendable (String) -> Void)? = nil,
+        onLog: (@Sendable (String) -> Void)? = nil,
+        asrFactory: @escaping ASRFactory,
+        polisherFactory: @escaping PolisherFactory
+    ) {
+        self.recordingsDirectory = recordingsDirectory
+        self.asrFactory = asrFactory
+        self.polisherFactory = polisherFactory
         self.config = config
         self.historyStore = historyStore
         self.onLiveText = onLiveText
@@ -52,15 +103,10 @@ public actor RecordingPipeline {
         self.currentEntryID = UUID().uuidString
         self.startedAt = Date()
 
-        let audioURL = EchoPaths.recordingsDirectory.appendingPathComponent("\(currentEntryID).wav")
+        let audioURL = recordingsDirectory.appendingPathComponent("\(currentEntryID).wav")
         self.wavWriter = try? WAVWriter(url: audioURL)
 
-        let asr = DashScopeRealtimeASR(
-            config: config.asr,
-            corpusText: vocab.asrCorpusText(),
-            onUpdate: onLiveText,
-            onLog: onLog
-        )
+        let asr = asrFactory(config.asr, vocab.asrCorpusText(), onLiveText, onLog)
         self.asrClient = asr
         try await asr.start()
     }
@@ -105,7 +151,7 @@ public actor RecordingPipeline {
         let liveChars = await asr.currentLiveCharCount
         onStage?(.finalizingASR(liveChars: liveChars))
 
-        let asrResult = try await asr.finish()
+        let asrResult = try await asr.finish(waitTimeoutSeconds: 6.0)
         let raw = asrResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
             if let path = audioPath {
@@ -146,16 +192,11 @@ public actor RecordingPipeline {
             excludeEntryID: currentEntryID
         )
 
-        let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: currentVocab)
+        let polish = polisherFactory(config.llm, currentVocab)
         do {
-            let polishResult = try await polisher.polish(
-                rawTranscript: raw,
-                activeApp: currentActiveApp,
-                recentHistory: recentHistory,
-                onProgress: { progress in
-                    onStage?(.polishing(progress))
-                }
-            )
+            let polishResult = try await polish(raw, currentActiveApp, recentHistory) { progress in
+                onStage?(.polishing(progress))
+            }
             entry.polishedText = polishResult.text
             entry.polishLatencyMs = polishResult.latencyMs
             entry.status = .completed
@@ -190,6 +231,19 @@ public actor RecordingPipeline {
         historyStore: HistoryStore,
         onProgress: (@Sendable (PolishProgress) -> Void)? = nil
     ) async throws -> HistoryEntry {
+        try await retryPolish(
+            entry: entry, config: config, historyStore: historyStore, onProgress: onProgress,
+            polisherFactory: defaultPolisherFactory
+        )
+    }
+
+    package static func retryPolish(
+        entry: HistoryEntry,
+        config: EchoConfig,
+        historyStore: HistoryStore,
+        onProgress: (@Sendable (PolishProgress) -> Void)? = nil,
+        polisherFactory: PolisherFactory
+    ) async throws -> HistoryEntry {
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         let recentHistory = RecentHistoryContext.build(
             rawTranscript: entry.rawText,
@@ -198,15 +252,10 @@ public actor RecordingPipeline {
             now: entry.createdAt,
             excludeEntryID: entry.id
         )
-        let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: vocab)
+        let polish = polisherFactory(config.llm, vocab)
         var updated = entry
         do {
-            let result = try await polisher.polish(
-                rawTranscript: entry.rawText,
-                activeApp: entry.activeApp,
-                recentHistory: recentHistory,
-                onProgress: onProgress
-            )
+            let result = try await polish(entry.rawText, entry.activeApp, recentHistory, onProgress)
             updated.polishedText = result.text
             updated.polishLatencyMs = result.latencyMs
             updated.status = .completed

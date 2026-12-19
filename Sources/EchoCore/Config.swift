@@ -134,7 +134,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         asr: ASRConfig = ASRConfig(),
         llm: LLMConfig = LLMConfig(),
         hotkey: HotkeyConfig = HotkeyConfig(),
-        vocabPath: String = "~/.config/echo/vocab.txt",
+        vocabPath: String = "",
         historyLimit: Int = 20,
         keepAudioRecordings: Int = 5,
         pasteRestoreDelayMs: Int = 150,
@@ -170,15 +170,22 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     }
 
     public var resolvedVocabURL: URL {
-        EchoPaths.expandTilde(vocabPath)
+        if vocabPath.isEmpty || (vocabPath == "~/.config/echo/vocab.txt" && EchoPaths.configDirectoryOverride != nil) {
+            return EchoPaths.defaultVocabFile
+        }
+        return EchoPaths.expandTilde(vocabPath)
     }
 }
 
 public enum EchoPaths {
-    public static var configDirectory: URL {
-        let override = ProcessInfo.processInfo.environment["ECHO_CONFIG_DIR"]?
+    fileprivate static var configDirectoryOverride: String? {
+        let path = (ProcessInfo.processInfo.environment["ECHO_CONFIG_DIR"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let override, !override.isEmpty {
+        return path.isEmpty ? nil : path
+    }
+
+    public static var configDirectory: URL {
+        if let override = configDirectoryOverride {
             return expandTilde(override)
         }
         return FileManager.default.homeDirectoryForCurrentUser
@@ -214,18 +221,20 @@ public enum EchoPaths {
     public static func ensureDirectories() throws {
         let fm = FileManager.default
         for dir in [configDirectory, historyDirectory, recordingsDirectory] {
-            if !fm.fileExists(atPath: dir.path) {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            }
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: configDirectory.path)
     }
 }
 
 public enum ConfigLoader {
     public static func load(from url: URL = EchoPaths.configFile) throws -> EchoConfig {
-        try EchoPaths.ensureDirectories()
         let fm = FileManager.default
+        if url == EchoPaths.configFile {
+            try EchoPaths.ensureDirectories()
+        } else {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
         if !fm.fileExists(atPath: url.path) {
             let defaults = EchoConfig()
             try save(defaults, to: url)
@@ -240,13 +249,17 @@ public enum ConfigLoader {
         let fm = FileManager.default
         let parent = url.deletingLastPathComponent()
         if !fm.fileExists(atPath: parent.path) {
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(config)
         data.append(0x0A)
         try data.write(to: url, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let attributes = try fm.attributesOfItem(atPath: url.path)
+        guard attributes[.posixPermissions] as? Int == 0o600 else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
+        }
     }
 }

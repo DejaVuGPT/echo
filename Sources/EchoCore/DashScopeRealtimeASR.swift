@@ -208,15 +208,56 @@ public struct ASRResult: Sendable {
     }
 }
 
+package protocol RealtimeWebSocketTask: AnyObject, Sendable {
+    func resume()
+    func sendText(_ text: String) async throws
+    func receiveText() async throws -> String
+    func cancel(closeCode: URLSessionWebSocketTask.CloseCode)
+}
+
+private final class URLSessionRealtimeWebSocketTask: RealtimeWebSocketTask {
+    private let task: URLSessionWebSocketTask
+
+    init(_ task: URLSessionWebSocketTask) {
+        self.task = task
+    }
+
+    func resume() { task.resume() }
+
+    func sendText(_ text: String) async throws {
+        try await task.send(.string(text))
+    }
+
+    func receiveText() async throws -> String {
+        while true {
+            switch try await task.receive() {
+            case .string(let text):
+                return text
+            case .data(let data):
+                if let text = String(data: data, encoding: .utf8) { return text }
+            @unknown default:
+                continue
+            }
+        }
+    }
+
+    func cancel(closeCode: URLSessionWebSocketTask.CloseCode) {
+        task.cancel(with: closeCode, reason: nil)
+    }
+}
+
 /// Streaming client for Alibaba Cloud DashScope `qwen3-asr-flash-realtime` with auto-reconnect.
 public actor DashScopeRealtimeASR {
     private let config: ASRConfig
     private let corpusText: String
-    private let session: URLSession
+    private let webSocketFactory: @Sendable (URLRequest) -> any RealtimeWebSocketTask
+    private let handshakeFallbackDelayMs: UInt64
+    private let updateConfirmTimeoutMs: UInt64 // Reserved for the session.updated confirmation phase.
+    private let reconnectBaseDelayMs: UInt64
     private let onUpdate: (@Sendable (String) -> Void)?
     private let onLog: (@Sendable (String) -> Void)?
 
-    private var socketTask: URLSessionWebSocketTask?
+    private var socketTask: (any RealtimeWebSocketTask)?
     private var receiveLoopTask: Task<Void, Never>?
     private var handshakeFallbackTask: Task<Void, Never>?
     private var accumulator = TranscriptAccumulator()
@@ -238,12 +279,33 @@ public actor DashScopeRealtimeASR {
         onUpdate: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
-        self.config = config
-        self.corpusText = corpusText
         let urlConfig = URLSessionConfiguration.default
         urlConfig.timeoutIntervalForRequest = 30
         urlConfig.timeoutIntervalForResource = 3600
-        self.session = URLSession(configuration: urlConfig)
+        let session = URLSession(configuration: urlConfig)
+        self.init(
+            config: config, corpusText: corpusText, onUpdate: onUpdate, onLog: onLog,
+            webSocketFactory: { URLSessionRealtimeWebSocketTask(session.webSocketTask(with: $0)) },
+            handshakeFallbackDelayMs: 250, updateConfirmTimeoutMs: 500, reconnectBaseDelayMs: 300
+        )
+    }
+
+    package init(
+        config: ASRConfig,
+        corpusText: String,
+        onUpdate: (@Sendable (String) -> Void)? = nil,
+        onLog: (@Sendable (String) -> Void)? = nil,
+        webSocketFactory: @escaping @Sendable (URLRequest) -> any RealtimeWebSocketTask,
+        handshakeFallbackDelayMs: UInt64,
+        updateConfirmTimeoutMs: UInt64,
+        reconnectBaseDelayMs: UInt64
+    ) {
+        self.config = config
+        self.corpusText = corpusText
+        self.webSocketFactory = webSocketFactory
+        self.handshakeFallbackDelayMs = handshakeFallbackDelayMs
+        self.updateConfirmTimeoutMs = updateConfirmTimeoutMs
+        self.reconnectBaseDelayMs = min(3000, reconnectBaseDelayMs)
         self.onUpdate = onUpdate
         self.onLog = onLog
     }
@@ -296,7 +358,7 @@ public actor DashScopeRealtimeASR {
             await sendRawAudio(silence, on: socket)
 
             if let finishPayload = try? RealtimeEventParser.buildSessionFinishPayload() {
-                try? await socket.send(.string(finishPayload))
+                try? await socket.sendText(finishPayload)
                 onLog?("-> session.finish")
             }
 
@@ -339,7 +401,7 @@ public actor DashScopeRealtimeASR {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
 
-        let task = session.webSocketTask(with: request)
+        let task = webSocketFactory(request)
         self.socketTask = task
         self.isSocketConfigured = false
         task.resume()
@@ -350,26 +412,26 @@ public actor DashScopeRealtimeASR {
         // Return immediately so microphone capture & UI start with zero lag; any initial PCM chunks
         // buffer in `pendingChunks` and flush automatically once `session.update` succeeds.
         handshakeFallbackTask?.cancel()
-        handshakeFallbackTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+        handshakeFallbackTask = Task { [weak self, handshakeFallbackDelayMs] in
+            try? await Task.sleep(for: .milliseconds(handshakeFallbackDelayMs))
             guard !Task.isCancelled else { return }
             await self?.sendSessionUpdateIfNeeded(for: task)
         }
     }
 
-    private func sendSessionUpdateIfNeeded(for task: URLSessionWebSocketTask) async {
+    private func sendSessionUpdateIfNeeded(for task: any RealtimeWebSocketTask) async {
         guard isActive, !isSocketConfigured, socketTask === task else { return }
         await sendSessionUpdate(on: task)
     }
 
-    private func sendSessionUpdate(on task: URLSessionWebSocketTask) async {
+    private func sendSessionUpdate(on task: any RealtimeWebSocketTask) async {
         guard !isSocketConfigured, socketTask === task else { return }
         do {
             let payload = try RealtimeEventParser.buildSessionUpdatePayload(
                 config: config,
                 corpusText: corpusText
             )
-            try await task.send(.string(payload))
+            try await task.sendText(payload)
             isSocketConfigured = true
             onLog?("-> session.update (vad=\(config.vadSilenceMs)ms, corpusChars=\(corpusText.count))")
             await flushPendingChunks(on: task)
@@ -379,7 +441,7 @@ public actor DashScopeRealtimeASR {
         }
     }
 
-    private func flushPendingChunks(on task: URLSessionWebSocketTask) async {
+    private func flushPendingChunks(on task: any RealtimeWebSocketTask) async {
         let chunks = pendingChunks
         pendingChunks.removeAll()
         pendingBytes = 0
@@ -389,12 +451,12 @@ public actor DashScopeRealtimeASR {
         }
     }
 
-    private func sendRawAudio(_ chunk: Data, on task: URLSessionWebSocketTask) async {
+    private func sendRawAudio(_ chunk: Data, on task: any RealtimeWebSocketTask) async {
         guard let payload = try? RealtimeEventParser.buildAudioAppendPayload(pcmChunk: chunk) else {
             return
         }
         do {
-            try await task.send(.string(payload))
+            try await task.sendText(payload)
         } catch {
             onLog?("audio chunk send failed: \(error.localizedDescription)")
             enqueuePending(chunk)
@@ -410,23 +472,14 @@ public actor DashScopeRealtimeASR {
         }
     }
 
-    private func startReceiveLoop(for task: URLSessionWebSocketTask) {
+    private func startReceiveLoop(for task: any RealtimeWebSocketTask) {
         receiveLoopTask?.cancel()
         receiveLoopTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    let message = try await task.receive()
+                    let text = try await task.receiveText()
                     guard let self else { return }
-                    switch message {
-                    case .string(let text):
-                        await self.handleMessage(text, from: task)
-                    case .data(let data):
-                        if let text = String(data: data, encoding: .utf8) {
-                            await self.handleMessage(text, from: task)
-                        }
-                    @unknown default:
-                        break
-                    }
+                    await self.handleMessage(text, from: task)
                 } catch {
                     guard let self else { return }
                     await self.handleDisconnect(from: task, reason: error.localizedDescription)
@@ -436,7 +489,7 @@ public actor DashScopeRealtimeASR {
         }
     }
 
-    private func handleMessage(_ jsonString: String, from task: URLSessionWebSocketTask) async {
+    private func handleMessage(_ jsonString: String, from task: any RealtimeWebSocketTask) async {
         guard socketTask === task else { return }
         let event = RealtimeEventParser.parse(jsonString: jsonString)
 
@@ -467,7 +520,7 @@ public actor DashScopeRealtimeASR {
         }
     }
 
-    private func handleDisconnect(from task: URLSessionWebSocketTask, reason: String) async {
+    private func handleDisconnect(from task: any RealtimeWebSocketTask, reason: String) async {
         guard socketTask === task else { return }
         if isFinishing || !isActive {
             completeConfiguredWaiters()
@@ -478,14 +531,14 @@ public actor DashScopeRealtimeASR {
         // Preserve any in-flight partial transcript before reconnecting
         accumulator.flushPartialAsSegment()
         isSocketConfigured = false
-        socketTask?.cancel(with: .goingAway, reason: nil)
+        socketTask?.cancel(closeCode: .goingAway)
         socketTask = nil
 
         reconnectCount += 1
-        let delayMs = min(3000, 300 * reconnectCount)
+        let delayMs = min(3000, reconnectBaseDelayMs * UInt64(reconnectCount))
         onLog?("ws dropped (\(reason)), reconnecting #\(reconnectCount) in \(delayMs)ms...")
 
-        try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+        try? await Task.sleep(for: .milliseconds(delayMs))
         guard isActive, !isFinishing else { return }
 
         let key = config.resolvedAPIKey()
@@ -534,7 +587,7 @@ public actor DashScopeRealtimeASR {
         handshakeFallbackTask = nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
-        socketTask?.cancel(with: .normalClosure, reason: nil)
+        socketTask?.cancel(closeCode: .normalClosure)
         socketTask = nil
         isSocketConfigured = false
         pendingChunks.removeAll()

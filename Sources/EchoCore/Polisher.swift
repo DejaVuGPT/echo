@@ -381,32 +381,142 @@ public enum PromptBuilder {
     }
 }
 
+package struct LLMHTTPStream: Sendable {
+    package let statusCode: Int
+    package let contentType: String
+    package let chunks: AsyncThrowingStream<Data, Error>
+
+    package init(statusCode: Int, contentType: String, chunks: AsyncThrowingStream<Data, Error>) {
+        self.statusCode = statusCode
+        self.contentType = contentType
+        self.chunks = chunks
+    }
+}
+
+package protocol LLMHTTPTransport: Sendable {
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream
+}
+
+private struct URLSessionLLMTransport: LLMHTTPTransport {
+    private static let sharedSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }()
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let (bytes, response) = try await Self.sharedSession.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
+            throw PolishError.emptyResponse
+        }
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let isSSE = contentType.lowercased().contains("text/event-stream")
+        let (chunks, continuation) = AsyncThrowingStream<Data, Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(32)
+        )
+        let reader = Task {
+            do {
+                var chunk = Data()
+                for try await byte in bytes {
+                    chunk.append(byte)
+                    if chunk.count == 4096 || (isSSE && byte == 0x0A) {
+                        try await Self.send(chunk, to: continuation)
+                        chunk = Data()
+                    }
+                }
+                if !chunk.isEmpty { try await Self.send(chunk, to: continuation) }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        continuation.onTermination = { @Sendable [task = bytes.task] _ in
+            reader.cancel()
+            task.cancel()
+        }
+        return LLMHTTPStream(statusCode: http.statusCode, contentType: contentType, chunks: chunks)
+    }
+
+    private static func send(_ chunk: Data, to continuation: AsyncThrowingStream<Data, Error>.Continuation) async throws {
+        // bufferingOldest rejects the new chunk when full. Retry it before pulling more bytes.
+        while true {
+            switch continuation.yield(chunk) {
+            case .enqueued: return
+            case .dropped: try await Task.sleep(for: .milliseconds(1))
+            case .terminated: throw CancellationError()
+            @unknown default: throw URLError(.unknown)
+            }
+        }
+    }
+}
+
+package struct SSELineBuffer {
+    private var pending: [UInt8] = []
+
+    package init() {}
+
+    package mutating func append(_ chunk: Data) -> [String] {
+        var lines: [String] = []
+        for byte in chunk {
+            if byte == 0x0A {
+                lines.append(takeLine())
+            } else {
+                pending.append(byte)
+            }
+        }
+        return lines
+    }
+
+    package mutating func finish() -> String? {
+        pending.isEmpty ? nil : takeLine()
+    }
+
+    private mutating func takeLine() -> String {
+        if pending.last == 0x0D { pending.removeLast() }
+        defer { pending.removeAll(keepingCapacity: true) }
+        return String(decoding: pending, as: UTF8.self)
+    }
+}
+
+package enum SSEEvent: Sendable, Equatable {
+    case delta(String)
+    case done
+    case ignore
+}
+
 public enum SSEChunkParser {
-    /// Parses one SSE `data: ...` line from OpenAI-compatible streaming responses.
-    /// Returns extracted `delta.content` text (ignoring `reasoning` / `reasoning_content`), or nil if none/done.
+    /// Returns visible content only, preserving the original nil result for [DONE] and reasoning.
     public static func extractDeltaContent(from line: String) -> String? {
+        guard case .delta(let content) = parse(line) else { return nil }
+        return content
+    }
+
+    package static func parse(_ line: String) -> SSEEvent {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("data:") else { return nil }
+        guard trimmed.hasPrefix("data:") else { return .ignore }
         let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload.isEmpty || payload == "[DONE]" { return nil }
+        if payload == "[DONE]" { return .done }
 
         guard let data = payload.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
               let first = choices.first
         else {
-            return nil
+            return .ignore
         }
 
         if let delta = first["delta"] as? [String: Any],
            let content = delta["content"] as? String {
-            return content
+            return .delta(content)
         }
         if let message = first["message"] as? [String: Any],
            let content = message["content"] as? String {
-            return content
+            return .delta(content)
         }
-        return nil
+        return .ignore
     }
 }
 
@@ -459,20 +569,20 @@ private final class ChunkProgressTracker: @unchecked Sendable {
 }
 
 public final class OpenAICompatiblePolisher: Sendable {
-    private static let sharedSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 300
-        cfg.httpMaximumConnectionsPerHost = 6
-        return URLSession(configuration: cfg)
-    }()
-
     private let config: LLMConfig
     private let vocab: Vocab
+    private let transport: any LLMHTTPTransport
 
     public init(config: LLMConfig, vocab: Vocab) {
         self.config = config
         self.vocab = vocab
+        self.transport = URLSessionLLMTransport()
+    }
+
+    package init(config: LLMConfig, vocab: Vocab, transport: any LLMHTTPTransport) {
+        self.config = config
+        self.vocab = vocab
+        self.transport = transport
     }
 
     public static func buildRequestBody(
@@ -663,36 +773,28 @@ public final class OpenAICompatiblePolisher: Sendable {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
-        let (bytes, response) = try await Self.sharedSession.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw PolishError.emptyResponse
-        }
-
-        if http.statusCode != 200 {
+        let response = try await transport.stream(for: request)
+        guard response.statusCode == 200 else {
             var errorBody = Data()
-            for try await byte in bytes {
-                errorBody.append(byte)
-                if errorBody.count >= 4096 { break }
+            for try await data in response.chunks {
+                errorBody.append(data.prefix(4096 - errorBody.count))
+                if errorBody.count == 4096 { break }
             }
             let text = String(decoding: errorBody, as: UTF8.self)
-            throw PolishError.httpError(statusCode: http.statusCode, body: text)
+            throw PolishError.httpError(statusCode: response.statusCode, body: text)
         }
 
         var collected = ""
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.contains("text/event-stream") {
-            for try await line in bytes.lines {
-                try Task.checkCancellation()
-                if let piece = SSEChunkParser.extractDeltaContent(from: line) {
-                    collected += piece
-                    tracker.append(piece, forChunk: chunk.index)
-                }
+        if response.contentType.lowercased().contains("text/event-stream") {
+            try await consumeSSE(response.chunks) { piece in
+                collected += piece
+                tracker.append(piece, forChunk: chunk.index)
             }
         } else {
             var fullData = Data()
-            for try await byte in bytes {
+            for try await data in response.chunks {
                 try Task.checkCancellation()
-                fullData.append(byte)
+                fullData.append(data)
             }
             if let obj = try? JSONSerialization.jsonObject(with: fullData) as? [String: Any],
                let choices = obj["choices"] as? [[String: Any]],
@@ -703,6 +805,7 @@ public final class OpenAICompatiblePolisher: Sendable {
             }
         }
 
+        try Task.checkCancellation()
         let cleaned = stripWrappingTranscriptTags(collected)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
@@ -711,6 +814,26 @@ public final class OpenAICompatiblePolisher: Sendable {
 
         tracker.markCompleted(chunk: chunk.index, finalText: cleaned)
         return cleaned
+    }
+
+    private func consumeSSE(
+        _ chunks: AsyncThrowingStream<Data, Error>,
+        onDelta: (String) -> Void
+    ) async throws {
+        var buffer = SSELineBuffer()
+        for try await data in chunks {
+            try Task.checkCancellation()
+            for line in buffer.append(data) {
+                switch SSEChunkParser.parse(line) {
+                case .delta(let piece): onDelta(piece)
+                case .done: return
+                case .ignore: continue
+                }
+            }
+        }
+        if let last = buffer.finish(), case .delta(let piece) = SSEChunkParser.parse(last) {
+            onDelta(piece)
+        }
     }
 
     private func stripWrappingTranscriptTags(_ text: String) -> String {

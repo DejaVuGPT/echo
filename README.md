@@ -13,6 +13,8 @@
 - `~/.config/echo/history/entries.jsonl`：最近 20 条转写记录（含 ASR 原文与整理稿）
 - `~/.config/echo/recordings/`：最近 5 条临时录音 WAV 留底，防止网络异常丢稿
 
+设置 `ECHO_CONFIG_DIR` 可将配置、历史、录音和默认词表移到专用目录。`vocabPath` 留空或沿用旧默认值 `~/.config/echo/vocab.txt` 时跟随该目录，其他路径按配置读取。
+
 ## 文档与脚本
 
 - [AGENTS.md](./AGENTS.md)：仓库定位、工程边界与交付验证清单
@@ -21,7 +23,7 @@
 ## 开发、测试与打包（无需 Xcode 工程）
 
 ```bash
-# 单元测试（无需 Xcode）
+# 离线单元测试（未指定 ECHO_CONFIG_DIR 时自动使用临时目录，结束后清理）
 swift run echo-tests
 
 # 检查本地配置
