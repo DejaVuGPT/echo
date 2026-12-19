@@ -99,8 +99,8 @@ class CLITests(unittest.TestCase):
         self.assertNotIn("local-fixture", result.stdout + result.stderr)
         self.assertEqual(len(requests), 1)
         system, user = requests[0]["messages"]
-        self.assertIn("英文直译", system["content"])
-        self.assertIn("Echo", user["content"])
+        self.assertIn("native-English", system["content"])
+        self.assertIn("Active app context: Echo", user["content"])
         self.assertIn("<transcript>\n好\n</transcript>", user["content"])
 
     def test_translate_single_h_redacts_http_400_url_before_masking(self):

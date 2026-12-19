@@ -10,7 +10,8 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 
 | 录音浮窗胶囊（非激活，不抢焦点） | 菜单栏控制与状态 |
 | :---: | :---: |
-| <img src="docs/images/recording-capsule.png" alt="Echo 录音浮窗胶囊" width="275" /> | <img src="docs/images/menu-bar.png" alt="Echo 菜单栏下拉界面" width="360" /> |
+| <img src="docs/images/recording-capsule.png" alt="Echo 录音浮窗胶囊" width="275" /> | <img src="docs/images/menu-bar.png" alt="Echo 录音中菜单栏下拉界面" width="320" /> |
+| <img src="docs/images/recording-capsule-en.png" alt="Echo 英文直译录音浮窗胶囊" width="304" /> | <img src="docs/images/menu-bar-en.png" alt="Echo 菜单栏英文直译入口" width="320" /> |
 
 ## 核心特点
 
