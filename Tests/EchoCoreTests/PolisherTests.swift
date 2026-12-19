@@ -27,6 +27,26 @@ struct FixedHTTP: LLMHTTPTransport {
     }
 }
 
+private struct SeamHTTP: LLMHTTPTransport {
+    let replies: [Character: String]
+    let midSentence: Set<Character>
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        guard let messages = json?["messages"] as? [[String: String]],
+              let user = messages.last?["content"],
+              let id = user.components(separatedBy: "<transcript>\n").last?.first,
+              let reply = replies[id] else { throw TestFailure(description: "unexpected chunk request") }
+        try expect(messages.first?["content"] == PromptBuilder.systemPrompt(vocab: Vocab()),
+                   "chunk hints changed the cached system prompt")
+        try expect(user.contains("不要自行重新从 1 开始编号") == (replies.count > 1), "wrong list hint for \(id)")
+        try expect(user.contains("不要把程序切分的半句当成口误残句删除") == midSentence.contains(id),
+                   "wrong boundary hint for \(id)")
+        let body = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": reply]]]])
+        return try await FixedHTTP(body: String(decoding: body, as: UTF8.self)).stream(for: request)
+    }
+}
+
 private final class ProgressLog: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [PolishProgress] = []
@@ -113,13 +133,13 @@ extension TestRunner {
 
         await runTest("transcriptChunkerSplitsLongTextWithContext") {
             let shortText = "今天测试一下 Echo 的短句整理。"
-            let shortChunks = TranscriptChunker.split(shortText, thresholdChars: 1200, targetChars: 850)
+            let shortChunks = TranscriptChunker.split(shortText)
             try expect(shortChunks.count == 1, "short text should not split")
             try expect(shortChunks[0].precedingContext == nil, "single chunk should have nil context")
 
             let sentence = "这是用于验证长口述按句边界切分并并发润色的测试句子，保持口语自然度非常重要。"
             let longText = Array(repeating: sentence, count: 60).joined()
-            let chunks = TranscriptChunker.split(longText, thresholdChars: 1200, targetChars: 850)
+            let chunks = TranscriptChunker.split(longText)
             try expect(chunks.count == 3, "expected 3 balanced chunks, got \(chunks.count)")
             try expect(chunks[0].precedingContext == nil, "first chunk should have nil context")
             try expect(!(chunks[1].precedingContext ?? "").isEmpty, "second chunk should carry preceding context")
@@ -132,6 +152,60 @@ extension TestRunner {
             let seamChunks = TranscriptChunker.split(seamInput, thresholdChars: 400, targetChars: 300)
             try expect(seamChunks.count >= 2, "expected continuation test to split")
             try expect(!seamChunks[1].text.hasPrefix("开始尝试"), "should not split right before continuation starter '开始'")
+        }
+
+        await runTest("transcriptThresholdAndAdjacentSeams") {
+            let sentence = String(repeating: "字", count: 899) + "。"
+            let full = sentence + sentence
+            let short = String(full.dropLast())
+            let single = TranscriptChunker.split("  " + short + "\n")
+            try expect(single == [TranscriptChunk(index: 0, text: short, precedingContext: nil)],
+                       "trimmed 1799 characters should stay in one chunk")
+            let atLimit = TranscriptChunker.split(full)
+            try expect(atLimit.map(\.text) == [sentence, sentence], "1800 characters did not trigger splitting")
+            try expect(atLimit.map(\.leadingSeam) == [nil, .sentence] &&
+                       atLimit.map(\.trailingSeam) == [.sentence, nil], "wrong sentence seams")
+
+            let a = String(repeating: "甲", count: 199) + "。"
+            let b = String(repeating: "乙", count: 199) + "。"
+            let c = String(repeating: "丙", count: 199) + "，"
+            let d = String(repeating: "丁", count: 198) + "。"
+            let mixed = TranscriptChunker.split(a + "\n" + b + c + d, thresholdChars: 200, targetChars: 200)
+            try expect(mixed.map(\.text) == [a, b, c, d], "paragraph whitespace lost or created a blank chunk")
+            try expect(mixed.map(\.leadingSeam) == [nil, .naturalParagraph, .sentence, .continuation] &&
+                       mixed.map(\.trailingSeam) == [.naturalParagraph, .sentence, .continuation, nil],
+                       "neighboring seam metadata diverged")
+        }
+
+        await runTest("transcriptProtectsWordBoundariesAndOrphanSpacing") {
+            let prefix = String(repeating: "a", count: 240)
+            for word in ["OpenAICompatiblePolisher", "EchoCore_v1.1.0", "2026121912345678"] {
+                let suffix = word + String(repeating: "乙", count: 159 - word.count)
+                let chunks = TranscriptChunker.split(prefix + " " + suffix, thresholdChars: 200, targetChars: 200)
+                try expect(chunks.map(\.text) == [prefix, suffix], "hard slice split \(word)")
+                try expect(chunks.first?.trailingSeam == .hardSlice && chunks.last?.leadingSeam == .hardSlice,
+                           "word-boundary slice needs mid-sentence protection")
+            }
+            let first = String(repeating: "甲", count: 199) + "。"
+            let english = String(repeating: "x", count: 184) + " First sentence. Next sentence."
+            let chunks = TranscriptChunker.split(first + english, thresholdChars: 200, targetChars: 200)
+            try expect(chunks.map(\.text) == [first, english], "orphan merge lost original English spacing")
+            try expect(chunks.last?.leadingSeam == .sentence && chunks.last?.trailingSeam == nil,
+                       "orphan merge left a phantom trailing seam")
+        }
+
+        await runTest("transcriptCorrectionAndEnumerationRespectSoftLimit") {
+            let first = String(repeating: "甲", count: 199) + "。"
+            let last = String(repeating: "乙", count: 130) + "。"
+            for prefix in ["不对", "说错了", "我改一下", "更正一下", "准确地说", "重新说", "应该改成",
+                           "我的意思是", "第二", "第三", "第四", "其次", "最后"] {
+                for size in [64, 65] {
+                    let next = prefix + String(repeating: "字", count: size - prefix.count - 1) + "。"
+                    let chunks = TranscriptChunker.split(first + next + last, thresholdChars: 200, targetChars: 200)
+                    let expected = size == 64 ? [first + next, last] : [first, next + last]
+                    try expect(chunks.map(\.text) == expected, "wrong 1.32 slack for \(prefix), length \(size)")
+                }
+            }
         }
 
         await runTest("transcriptChunkerKeepsLeadInsAndRecognizesDelimiters") {
@@ -590,6 +664,47 @@ extension TestRunner {
             try expect(!direct.localizedDescription.contains("example-credential"), "direct error description leaked")
         }
 
+        await runTest("polishSeamAwareJoiningAndMultiChunkPrompts") {
+            let config = LLMConfig(apiKey: "fixture", chunkPolishThresholdChars: 200, chunkTargetChars: 200)
+            let a = String(repeating: "甲", count: 199)
+            let b = String(repeating: "乙", count: 199) + "。"
+            let hard = String(repeating: "甲", count: 250) + String(repeating: "乙", count: 150)
+            for (source, left, right, separator, partial) in [
+                (a + "。" + b, "句末。", "下一句。", "\n\n", false),
+                (a + "。\n\n" + b, "段末", "新段", "\n\n", false),
+                (a + "。" + b, "说明\n1. 第一项", "2. 第二项\n结尾", "\n", false),
+                (a + "\n" + b, "- 条目甲", "- 条目乙", "\n", false),
+                (a + "。" + b, "1、甲", "2、乙", "\n", false),
+                (a + "。" + b, "1.2 版", "1.3 版", "\n\n", false),
+                (a + "。" + b, "- 条目甲\n总结", "- 条目乙", "\n\n", false),
+                (a + "，" + b, "保持，", "连贯。", "", true),
+                (a + "；" + b, "中文", "续句", "", true),
+                (a + "、" + b, "v2", "API", " ", true),
+                (a + "," + b, "First,", "next", " ", true),
+                (a + ";" + b, "one;", "2", " ", true),
+                (hard, "First.", "Next", " ", true),
+                (hard, "Echo", "2026", " ", true),
+                (hard, "程序", "切分", "", true),
+                (hard, "第一，", "Echo", "", true)
+            ] {
+                let http = SeamHTTP(replies: ["甲": left, "乙": right], midSentence: partial ? ["甲", "乙"] : [])
+                let polisher = OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
+                let result = try await polisher.polish(rawTranscript: source)
+                try expect(result.chunkCount == 2 && result.text == left + separator + right,
+                           "wrong join between \(left) and \(right)")
+            }
+            let mixed = a + "。" + String(repeating: "乙", count: 199) + "，" + String(repeating: "丙", count: 200)
+            let http = SeamHTTP(replies: ["甲": "开头。", "乙": "中间，", "丙": "结尾。"], midSentence: ["乙", "丙"])
+            let multi = OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
+            let joined = try await multi.polish(rawTranscript: mixed)
+            try expect(joined.text == "开头。\n\n中间，结尾。", "mixed seam kinds were not applied by source index")
+
+            let single = OpenAICompatiblePolisher(config: config, vocab: Vocab(),
+                                                 transport: SeamHTTP(replies: ["甲": "单段"], midSentence: []))
+            let result = try await single.polish(rawTranscript: a + "。尾巴。")
+            try expect(result.text == "单段" && result.chunkCount == 1, "merged single chunk received split hints")
+        }
+
         await runTest("polishConcurrentLimitOrderingProgressAndDone") {
             let http = ControlledHTTP()
             let log = ProgressLog()
@@ -640,6 +755,8 @@ extension TestRunner {
             let runOn = String(repeating: "字", count: 503)
             let hard = TranscriptChunker.split(runOn, thresholdChars: 200, targetChars: 200)
             try expect(hard.map { $0.text.count } == [250, 253], "fixed slicing or tiny-tail merge failed")
+            try expect(hard.map(\.leadingSeam) == [nil, .hardSlice] && hard.map(\.trailingSeam) == [.hardSlice, nil],
+                       "unpunctuated split lost hard-slice metadata")
             try expect(hard.map(\.text).joined() == runOn && hard.last?.precedingContext?.count == 130, "bad hard context")
             let unit = String(repeating: "句", count: 99) + "。"
             let sentences = TranscriptChunker.split(String(repeating: unit, count: 4), thresholdChars: 200, targetChars: 200)

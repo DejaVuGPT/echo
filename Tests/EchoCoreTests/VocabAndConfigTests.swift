@@ -138,6 +138,8 @@ extension TestRunner {
             try expect(partial.llm == LLMConfig(disableThinking: false, chunkTargetChars: 600),
                        "missing effort should follow disableThinking without resetting chunk overrides")
             try expect(partial.llm.reasoningEffort.isEmpty, "implicitly disabled thinking")
+            let custom = try decoder.decode(LLMConfig.self, from: Data(#"{"chunkPolishThresholdChars":1500}"#.utf8))
+            try expect(custom.chunkPolishThresholdChars == 1500, "explicit threshold replaced by new default")
         }
 
         await runTest("legacyConfigDecodingBackwardsCompatibility") {
@@ -175,7 +177,7 @@ extension TestRunner {
             try expect(decoded.interactionSounds == false, "interactionSounds should default to false")
             try expect(decoded.muteBackgroundAudio == true, "muteBackgroundAudio should default to true")
             try expect(decoded.llm.reasoningEffort == "none", "legacy disableThinking=true should default reasoningEffort to none")
-            try expect(decoded.llm.chunkPolishThresholdChars == 1200, "chunkPolishThresholdChars default mismatch")
+            try expect(decoded.llm.chunkPolishThresholdChars == 1800, "chunkPolishThresholdChars default mismatch")
             try expect(decoded.llm.chunkTargetChars == 850, "chunkTargetChars default mismatch")
             try expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
             let freshDefaults = EchoConfig()

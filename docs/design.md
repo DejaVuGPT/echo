@@ -15,7 +15,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
   -> 再次按 Option+E 结束
      |-- 排空转换器尾音，恢复系统声音，等待本地分片写入并入队，再发送 320ms 尾静音 + session.finish，胶囊实时显示「收尾识别中」
      |-- 立即将 ASR 原文落盘至 ~/.config/echo/history/entries.jsonl（防丢稿）
-     |-- 流式调用 OpenAI 兼容 LLM（显式关思考；达到默认 1200 字阈值后按句边界与续句保护分段并发润色，带前段只读上下文）
+     |-- 流式调用 OpenAI 兼容 LLM（显式关思考；达到默认 1800 字阈值后按句边界与续句保护分段并发润色，带前段只读上下文）
      |     胶囊实时展示阶段与已生成字数进度（不显示冗长文字预览）；整理中可按 Esc 取消并保留原文
      `-- 校验前台应用是否切换：与停录时的 PID 相同才尝试自动粘贴；PID 不同或任一不可用则只复制并提示
 ```
@@ -43,7 +43,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 
 1. 服务端自动切句（`server_vad`）：百炼 Realtime 的 Manual 模式建议单段不超过 60 秒。Echo 启用 `turn_detection: { type: "server_vad", threshold: 0.2, silence_duration_ms: 800 }`，按自然停顿不断产出 `conversation.item.input_audio_transcription.completed` 句段，`TranscriptAccumulator` 持续累加，结束后自动拼合。
 2. 断线自动重连与 10 秒缓冲：断线时先将当前未落定的 `partialText + stash` 保存为句段，采用有上限的线性退避（默认 `min(3000, 300 × 重连次数)` 毫秒）。所有 PCM 统一进入 ASR 出站队列，最多缓存 10 秒（320 KB），溢出时淘汰最旧分片并统计丢失字节数。发送成功且连接代际未变时才移除队首，发送失败后重试队首和未发送后缀。
-3. 原文先落盘再润色：按结束键收到 ASR 原文后立刻落盘 `entries.jsonl`（状态 `raw_saved`），原子写入并校验 `0600` 成功后才通知 `rawSaved` 并开始润色。润色阶段使用 SSE 流式接收、120 秒请求超时，并在原文超过 `llm.chunkPolishThresholdChars`（默认 1200 字）时按自然句边界自动拆分为均衡片段并发润色（`chunkTargetChars` 默认 850、`maxConcurrentChunks` 默认 3，`TranscriptChunker` 避开续句词与半句收尾处切分，每段携带前段末尾只读 `<context>` 保持语义衔接），尽量兼顾长稿衔接与等待时间；整理期间胶囊实时透出阶段进度与字数，支持 `Esc` 随时取消而不丢原文；若润色失败，自动按配置回退贴入 ASR 原文，并在菜单栏历史中保留「复制原文」「重新润色并复制」「显示录音文件」入口。
+3. 原文先落盘再润色：按结束键收到 ASR 原文后立刻落盘 `entries.jsonl`（状态 `raw_saved`），原子写入并校验 `0600` 成功后才通知 `rawSaved` 并开始润色。润色阶段使用 SSE 流式接收、120 秒请求超时，并在去除首尾空白后的原文字数达到 `llm.chunkPolishThresholdChars`（默认 1800 字）时按自然句边界自动拆分为均衡片段并发润色（`chunkTargetChars` 默认 850、`maxConcurrentChunks` 默认 3，`TranscriptChunker` 避开续句词与半句收尾处切分，每段携带前段末尾只读 `<context>` 保持语义衔接），尽量兼顾长稿衔接与等待时间；整理期间胶囊实时透出阶段进度与字数，支持 `Esc` 随时取消而不丢原文；若润色失败，自动按配置回退贴入 ASR 原文，并在菜单栏历史中保留「复制原文」「重新润色并复制」「显示录音文件」入口。
 
 ### 实时连接与收尾
 
@@ -70,7 +70,14 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 
 ## 4. 润色 Prompt 约束与模型适配
 
-流式润色按原顺序合并并发分段。进度回调串行派发，去除包裹标签后已生成字数不回退。收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次润色失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor` 与 ASR/LLM 无效端点错误统一去除 URL 用户名、密码、查询参数及片段，无法解析时只显示「无效地址」。HTTP 错误优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，移除凭据并限制摘要为 120 字；不回显长篇非结构化正文。
+长稿分段与合并：
+
+- 默认目标为每段 850 字，最多 3 段并发。按全文长度均衡分配目标字数，优先按段落和句末切分；遇到「不对」「更正一下」「第二」「最后」等改口或枚举衔接词，或前句以引导词收尾，允许合并到均衡目标的 1.32 倍。孤立短尾段在去除段首尾空白前并入前段，保留原始词间空格。
+- 单句超过均衡目标的 1.25 倍时，先按逗号、分号、顿号等弱标点拆分。仍超长时，在切点前最多回看 64 个字符找空白，找不到才按字符上限硬切。`TranscriptChunk` 的 `leadingSeam` / `trailingSeam` 记录相邻切点，首段无前接缝，末段无后接缝。
+- 只有实际分为多段时，才在各段 `userPrompt` 中提示保留已有编号，编号不明时优先用无序要点，不重新从 1 编号。任一端为弱标点或硬切时，另提示保留边界信息，不把程序切分的半句当口误删除。后续段携带前段末尾最多 130 字的只读上下文；`systemPrompt` 不随分段变化。
+- 并发结果按原索引合并。段落或句末切点（`naturalParagraph` / `sentence`）默认用空行分隔；前段末行和后段首行都是列表项时只换行一次。弱标点或硬切（`continuation` / `hardSlice`）直接衔接；若后段以 ASCII 字母或数字开头，且前段以 ASCII 字母、数字或 `,`、`;`、`.` 结尾，则补一个空格。
+
+进度回调串行派发，去除包裹标签后已生成字数不回退。收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次润色失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor` 与 ASR/LLM 无效端点错误统一去除 URL 用户名、密码、查询参数及片段，无法解析时只显示「无效地址」。HTTP 错误优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，移除凭据并限制摘要为 120 字；不回显长篇非结构化正文。
 
 固定在 `PromptBuilder.systemPrompt`：
 - 仅做去口癖/卡顿重复/离麦杂音、合并中途改口与文末回指补充、还原口语路径与文件名（`slash` -> `/`、`点` -> `.`）、保留自然夹用的英文技术短语、规范阿拉伯数字与常用单位、按主题自然分段并在列举要点或逐条反馈时输出清晰编号列表。

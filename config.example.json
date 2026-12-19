@@ -19,7 +19,7 @@
     "temperature": 0.1,
     "timeoutSeconds": 120,
     "minCharsToPolish": 4,
-    "chunkPolishThresholdChars": 1200,
+    "chunkPolishThresholdChars": 1800,
     "chunkTargetChars": 850,
     "maxConcurrentChunks": 3
   },

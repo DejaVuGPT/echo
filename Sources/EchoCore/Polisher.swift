@@ -62,32 +62,74 @@ public struct PolishProgress: Sendable, Equatable {
     }
 }
 
+public enum ChunkSeamKind: Sendable, Equatable {
+    case naturalParagraph, sentence, continuation, hardSlice
+
+    fileprivate var isMidSentence: Bool { self == .continuation || self == .hardSlice }
+
+    fileprivate func separator(between left: String, and right: String) -> String {
+        if isMidSentence {
+            func isASCIIWord(_ ch: Character) -> Bool { ch.isASCII && (ch.isLetter || ch.isNumber) }
+            guard let last = left.last, let first = right.first, isASCIIWord(first) else { return "" }
+            return isASCIIWord(last) || ",;.".contains(last) ? " " : ""
+        }
+
+        // Only the two lines touching the seam determine whether a list continues.
+        let lastLine = left.split(whereSeparator: \.isNewline).last ?? ""
+        let firstLine = right.prefix { !$0.isNewline }
+        let listPrefix = #"^\s*(?:[0-9]+(?:[.)]\s+|[、）])|[-*+]\s+|•)"#
+        let continuesList = lastLine.range(of: listPrefix, options: .regularExpression) != nil
+            && firstLine.range(of: listPrefix, options: .regularExpression) != nil
+        return continuesList ? "\n" : "\n\n"
+    }
+}
+
 public struct TranscriptChunk: Sendable, Equatable {
     public let index: Int
     public let text: String
     public let precedingContext: String?
+    public let leadingSeam: ChunkSeamKind?
+    public let trailingSeam: ChunkSeamKind?
 
-    public init(index: Int, text: String, precedingContext: String?) {
+    public init(
+        index: Int, text: String, precedingContext: String?,
+        leadingSeam: ChunkSeamKind? = nil, trailingSeam: ChunkSeamKind? = nil
+    ) {
         self.index = index
         self.text = text
         self.precedingContext = precedingContext
+        self.leadingSeam = leadingSeam
+        self.trailingSeam = trailingSeam
     }
 }
 
 public enum TranscriptChunker {
     private static let continuationPrefixes: [String] = [
         "因为", "所以", "但是", "但", "而且", "然后", "开始", "并且", "或者", "还有", "以及",
-        "就是", "也就是", "也就是说", "是", "而", "不过", "其实", "甚至", "同时", "另外"
+        "就是", "也就是", "也就是说", "是", "而", "不过", "其实", "甚至", "同时", "另外",
+        "不对", "说错了", "我改一下", "更正一下", "准确地说", "重新说", "应该改成", "我的意思是",
+        "第二", "第三", "第四", "其次", "最后"
     ]
 
     private static let trailingLeadInSuffixes: [String] = [
         "来说。", "的话。", "就是。", "那个。", "只有。", "包括。"
     ]
 
+    // Keep the original whitespace until all bucket and orphan-tail merges are complete.
+    private struct Unit {
+        var text: String
+        var trailingSeam: ChunkSeamKind?
+
+        mutating func append(_ next: Unit) {
+            text += next.text
+            trailingSeam = next.trailingSeam
+        }
+    }
+
     /// Splits long transcripts into balanced sentence-aligned chunks for concurrent polishing.
     public static func split(
         _ rawText: String,
-        thresholdChars: Int = 1200,
+        thresholdChars: Int = 1800,
         targetChars: Int = 850
     ) -> [TranscriptChunk] {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -106,43 +148,35 @@ public enum TranscriptChunker {
             return [TranscriptChunk(index: 0, text: trimmed, precedingContext: nil)]
         }
 
-        var buckets: [String] = []
-        var current = ""
-        for unit in units {
-            let projected = current.count + unit.count
-            if !current.isEmpty && projected > balancedTarget {
-                // Avoid cutting right before a continuation clause or right after a lead-in stub
-                // when keeping the next short unit stays within reasonable slack.
-                let riskySeam = startsWithContinuation(unit) || endsWithLeadIn(current)
-                if riskySeam && projected <= softSlackTarget {
-                    current += unit
-                } else {
-                    buckets.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
+        var buckets: [Unit] = []
+        var current = units[0]
+        for unit in units.dropFirst() {
+            let projected = current.text.count + unit.text.count
+            if projected > balancedTarget {
+                let riskySeam = startsWithContinuation(unit.text) || endsWithLeadIn(current.text)
+                if !riskySeam || projected > softSlackTarget {
+                    buckets.append(current)
                     current = unit
+                    continue
                 }
-            } else {
-                current += unit
             }
+            current.append(unit)
         }
-        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !remainder.isEmpty {
-            buckets.append(remainder)
-        }
+        buckets.append(current)
 
-        // Merge tiny orphan trailing chunk back into the previous bucket
         let minTrailingChars = min(220, max(120, balancedTarget / 3))
-        if buckets.count >= 2, let last = buckets.last, last.count < minTrailingChars {
+        if buckets.count >= 2, let last = buckets.last, last.text.count < minTrailingChars {
             let tail = buckets.removeLast()
-            buckets[buckets.count - 1] += tail
+            buckets[buckets.count - 1].append(tail)
         }
 
-        if buckets.count <= 1 {
-            return [TranscriptChunk(index: 0, text: trimmed, precedingContext: nil)]
-        }
-
-        return buckets.enumerated().map { idx, body in
-            let context: String? = idx > 0 ? tailContext(from: buckets[idx - 1], maxChars: 130) : nil
-            return TranscriptChunk(index: idx, text: body, precedingContext: context)
+        return buckets.enumerated().map { idx, bucket in
+            let previous = idx > 0 ? buckets[idx - 1] : nil
+            return TranscriptChunk(
+                index: idx, text: bucket.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                precedingContext: previous.map { tailContext(from: $0.text, maxChars: 130) },
+                leadingSeam: previous?.trailingSeam, trailingSeam: bucket.trailingSeam
+            )
         }
     }
 
@@ -156,58 +190,61 @@ public enum TranscriptChunker {
         return trailingLeadInSuffixes.contains { trimmed.hasSuffix($0) }
     }
 
-    private static func splitIntoUnits(_ text: String, maxUnitChars: Int) -> [String] {
-        let primaryBreaks: Set<Character> = ["。", "！", "？", "\n"]
-        let secondaryBreaks: Set<Character> = ["，", "；", "、", ",", ";"]
-
-        let sentences = splitByDelimiters(text, primary: primaryBreaks, allowASCIIEndPunct: true)
-        var result: [String] = []
-        for sentence in sentences {
-            if sentence.count <= maxUnitChars {
+    private static func splitIntoUnits(_ text: String, maxUnitChars: Int) -> [Unit] {
+        var result: [Unit] = []
+        for sentence in splitByDelimiters(Unit(text: text, trailingSeam: nil), weak: false) {
+            guard sentence.text.count > maxUnitChars else {
                 result.append(sentence)
-            } else {
-                let subParts = splitByDelimiters(sentence, primary: secondaryBreaks, allowASCIIEndPunct: false)
-                for part in subParts {
-                    if part.count <= maxUnitChars {
-                        result.append(part)
-                    } else {
-                        // Last-resort fixed slice for unpunctuated long run-on speech
-                        var start = part.startIndex
-                        while start < part.endIndex {
-                            let end = part.index(start, offsetBy: maxUnitChars, limitedBy: part.endIndex) ?? part.endIndex
-                            result.append(String(part[start..<end]))
-                            start = end
-                        }
+                continue
+            }
+            // Prefer weak punctuation before falling back to a bounded word-boundary search.
+            for part in splitByDelimiters(sentence, weak: true) {
+                var rest = part.text[...]
+                while let limit = rest.index(rest.startIndex, offsetBy: maxUnitChars, limitedBy: rest.endIndex),
+                      limit < rest.endIndex {
+                    var end = limit
+                    if !rest[limit].isWhitespace,
+                       let space = rest[..<limit].suffix(64).lastIndex(where: \.isWhitespace) {
+                        end = space
                     }
+                    while end < rest.endIndex && rest[end].isWhitespace { rest.formIndex(after: &end) }
+                    guard end < rest.endIndex else { break }
+                    result.append(Unit(text: String(rest[..<end]), trailingSeam: .hardSlice))
+                    rest = rest[end...]
                 }
+                result.append(Unit(text: String(rest), trailingSeam: part.trailingSeam))
             }
         }
-        return result.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return result
     }
 
-    private static func splitByDelimiters(
-        _ text: String,
-        primary: Set<Character>,
-        allowASCIIEndPunct: Bool
-    ) -> [String] {
-        var parts: [String] = []
-        var current = ""
-        let chars = Array(text)
-        for i in 0..<chars.count {
+    private static func splitByDelimiters(_ unit: Unit, weak: Bool) -> [Unit] {
+        let chars = Array(unit.text)
+        var parts: [Unit] = []
+        var start = 0
+        var i = 0
+        while i < chars.count {
             let ch = chars[i]
-            current.append(ch)
-            let isPrimary = primary.contains(ch)
-            let isASCIIEnd: Bool = allowASCIIEndPunct
-                && (ch == "." || ch == "!" || ch == "?")
-                && (i + 1 == chars.count || chars[i + 1] == " " || chars[i + 1] == "\n")
-            if isPrimary || isASCIIEnd {
-                parts.append(current)
-                current = ""
+            i += 1
+            var seam: ChunkSeamKind
+            if weak {
+                guard "，；、,;".contains(ch) else { continue }
+                seam = .continuation
+            } else {
+                let asciiEnd = ".!?".contains(ch) && (i == chars.count || chars[i].isWhitespace)
+                guard ch.isNewline || "。！？".contains(ch) || asciiEnd else { continue }
+                seam = ch.isNewline ? .naturalParagraph : .sentence
             }
+            // A newline following a full stop is one paragraph seam, not a separate blank unit.
+            while i < chars.count && chars[i].isWhitespace {
+                if chars[i].isNewline { seam = .naturalParagraph }
+                i += 1
+            }
+            if i == chars.count { break }
+            parts.append(Unit(text: String(chars[start..<i]), trailingSeam: seam))
+            start = i
         }
-        if !current.isEmpty {
-            parts.append(current)
-        }
+        parts.append(Unit(text: String(chars[start...]), trailingSeam: unit.trailingSeam))
         return parts
     }
 
@@ -370,7 +407,9 @@ public enum PromptBuilder {
         rawTranscript: String,
         activeApp: String?,
         precedingContext: String? = nil,
-        recentHistory: String? = nil
+        recentHistory: String? = nil,
+        leadingSeam: ChunkSeamKind? = nil,
+        trailingSeam: ChunkSeamKind? = nil
     ) -> String {
         var lines: [String] = []
         if let app = activeApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
@@ -382,6 +421,12 @@ public enum PromptBuilder {
         } else if let recent = recentHistory?.trimmingCharacters(in: .whitespacesAndNewlines), !recent.isEmpty {
             lines.append("同一应用刚刚的口述记录（仅供短句同音错字纠偏与专词延续参考，绝对不要重复输出 <recent_history> 中的任何文字）：")
             lines.append("<recent_history>\n\(recent)\n</recent_history>")
+        }
+        if leadingSeam != nil || trailingSeam != nil {
+            lines.append("若原文延续上文的编号要点，请保留原有序号；无法确定是否承接上文编号时，优先使用无序要点，不要自行重新从 1 开始编号。")
+            if leadingSeam?.isMidSentence == true || trailingSeam?.isMidSentence == true {
+                lines.append("本段首尾可能由程序按长度切分而非自然句末，请保留边界处的有效信息，不要把程序切分的半句当成口误残句删除。")
+            }
         }
         lines.append("请整理以下 <transcript> 标签内的语音口述原文，只输出整理后的文本：")
         lines.append("<transcript>\n\(rawTranscript)\n</transcript>")
@@ -613,7 +658,9 @@ public final class OpenAICompatiblePolisher: Sendable {
         rawTranscript: String,
         activeApp: String?,
         precedingContext: String? = nil,
-        recentHistory: String? = nil
+        recentHistory: String? = nil,
+        leadingSeam: ChunkSeamKind? = nil,
+        trailingSeam: ChunkSeamKind? = nil
     ) -> [String: Any] {
         let cleanBase = config.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         var body: [String: Any] = [
@@ -626,7 +673,9 @@ public final class OpenAICompatiblePolisher: Sendable {
                         rawTranscript: rawTranscript,
                         activeApp: activeApp,
                         precedingContext: precedingContext,
-                        recentHistory: recentHistory
+                        recentHistory: recentHistory,
+                        leadingSeam: leadingSeam,
+                        trailingSeam: trailingSeam
                     )
                 ]
             ],
@@ -776,12 +825,13 @@ public final class OpenAICompatiblePolisher: Sendable {
         }
 
         try Task.checkCancellation()
-        let combined = orderedResults
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-        guard !combined.isEmpty else {
-            throw PolishError.emptyResponse
+        // polishSingleChunk already trimmed each result. Never drop a slot and shift the seams.
+        guard !orderedResults.contains(where: \.isEmpty) else { throw PolishError.emptyResponse }
+        var combined = orderedResults[0]
+        for i in orderedResults.indices.dropFirst() {
+            let seam = chunks[i].leadingSeam ?? .sentence
+            combined += seam.separator(between: orderedResults[i - 1], and: orderedResults[i])
+            combined += orderedResults[i]
         }
 
         let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
@@ -804,7 +854,9 @@ public final class OpenAICompatiblePolisher: Sendable {
             rawTranscript: chunk.text,
             activeApp: activeApp,
             precedingContext: chunk.precedingContext,
-            recentHistory: recentHistory
+            recentHistory: recentHistory,
+            leadingSeam: chunk.leadingSeam,
+            trailingSeam: chunk.trailingSeam
         )
 
         var request = URLRequest(url: url)

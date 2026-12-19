@@ -16,7 +16,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 
 - 纯 Swift 原生轻量：直接基于 AppKit、Foundation、AVAudioEngine 与 Carbon 构建，零外部包依赖，内存与电量开销极低。
 - 不抢焦点、不污染剪贴板：非激活浮窗胶囊展示实时声波与处理进度；自动粘贴前复核前台应用 PID，并为临时剪贴板打上瞬态标记（避免污染 Raycast、Paste、Maccy、Alfred 等剪贴板历史），粘贴后自动恢复原剪贴板内容。
-- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再润色；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）、长稿自动分段并发润色；录音与润色过程中随时按 `Esc` 取消。
+- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再润色；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发润色，合并时保留列表衔接和英文词间空格。录音与润色过程中随时按 `Esc` 取消。
 - 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
 - 模型与配置完全可控：自带 API Key 直连阿里云百炼实时 ASR 与任意 OpenAI 兼容 LLM（Ollama Cloud、DeepSeek 官网、百炼等），快捷键、录音静音、留底数量均可自定义。
 - 本地存储与隐私：不抓取屏幕或编辑器正文，不读取剪贴板历史，不收集任何账号或遥测数据；配置、历史与录音全部保存在 `~/.config/echo/`（目录权限 `0700`，文件权限 `0600`）。
@@ -183,7 +183,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
 | `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
 | `llm.minCharsToPolish` | `4` | 短于该字数的口述跳过自动润色；启用润色时，菜单「重新润色并复制」不受此限制 |
-| `llm.chunkPolishThresholdChars` | `1200` | 原文超过该字数时自动按句边界分段并发润色 |
+| `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发润色，优先在段落和句末切分 |
 | `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
 | `hotkey.key` / `hotkey.modifiers` | `"e"` / `["option"]` | 全局快捷键配置，详见下文 |
 | `historyLimit` | `1000` | 本地历史文件最多保留的转写条数（菜单栏下拉只展示最新 20 条） |

@@ -60,7 +60,7 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         temperature: Double = 0.1,
         timeoutSeconds: Double = 120,
         minCharsToPolish: Int = 4,
-        chunkPolishThresholdChars: Int = 1200,
+        chunkPolishThresholdChars: Int = 1800,
         chunkTargetChars: Int = 850,
         maxConcurrentChunks: Int = 3
     ) {
