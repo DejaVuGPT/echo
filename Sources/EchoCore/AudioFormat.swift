@@ -3,9 +3,13 @@ import Foundation
 public enum AudioError: Error, LocalizedError {
     case invalidWAV(String)
     case unsupportedFormat(String)
+    case ioFailed(String)
+    case corruptedWAV(String)
 
     public var errorDescription: String? {
         switch self {
+        case .ioFailed(let reason): return "录音文件读写失败：\(reason)"
+        case .corruptedWAV(let reason): return "音频数据损坏：\(reason)"
         case .invalidWAV(let reason): return "无效 WAV 文件：\(reason)"
         case .unsupportedFormat(let reason): return "不支持的音频格式：\(reason)"
         }
@@ -72,16 +76,35 @@ public enum AudioFormat {
 
     /// Reads 16kHz mono PCM16LE data from either a `.wav` file or raw `.pcm` file.
     public static func readPCM16(from url: URL) throws -> Data {
+        try readPCM16(from: url, recoverHeader: false)
+    }
+
+    /// Only Echo's exact placeholder header is eligible for crash recovery.
+    public static func readPCM16AllowingUnfinalizedHeader(from url: URL) throws -> Data {
+        try readPCM16(from: url, recoverHeader: true)
+    }
+
+    private static func readPCM16(from url: URL, recoverHeader: Bool) throws -> Data {
         let data = try Data(contentsOf: url)
         if url.pathExtension.lowercased() == "pcm" {
+            guard data.count.isMultiple(of: bytesPerSample) else {
+                throw AudioError.corruptedWAV("PCM 样本不完整")
+            }
             return data
         }
-        guard data.count >= 44,
-              String(data: data.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
-              String(data: data.subdata(in: 8..<12), encoding: .ascii) == "WAVE"
-        else {
-            throw AudioError.invalidWAV("缺少 RIFF/WAVE 头")
+        guard data.starts(with: "RIFF".utf8) else { throw AudioError.invalidWAV("缺少 RIFF 头") }
+        guard data.count >= 12 else { throw AudioError.corruptedWAV("RIFF 头截断") }
+        guard data[8..<12].elementsEqual("WAVE".utf8) else { throw AudioError.invalidWAV("缺少 WAVE 标识") }
+
+        let placeholder = makeWAVHeader(dataByteCount: 0)
+        if data.count > placeholder.count, data.starts(with: placeholder) {
+            guard recoverHeader, (data.count - placeholder.count).isMultiple(of: bytesPerSample) else {
+                throw AudioError.corruptedWAV("文件头未回写或 PCM 样本不完整")
+            }
+            return data.subdata(in: placeholder.count..<data.count)
         }
+        let riffEnd = Int(data.readUInt32LE(at: 4)) + 8
+        guard riffEnd >= 12, riffEnd <= data.count else { throw AudioError.corruptedWAV("RIFF 长度异常") }
 
         var offset = 12
         var foundFmt = false
@@ -90,15 +113,17 @@ public enum AudioFormat {
         var sampleRate: UInt32 = 0
         var bitsPerSample: UInt16 = 0
 
-        while offset + 8 <= data.count {
+        while offset < riffEnd {
+            guard offset + 8 <= riffEnd else { throw AudioError.corruptedWAV("区块头截断") }
             let chunkID = String(data: data.subdata(in: offset..<(offset + 4)), encoding: .ascii) ?? ""
             let chunkSize = Int(data.readUInt32LE(at: offset + 4))
             let payloadStart = offset + 8
-            let payloadEnd = min(data.count, payloadStart + chunkSize)
+            let payloadEnd = payloadStart + chunkSize
+            guard payloadEnd <= riffEnd else { throw AudioError.corruptedWAV("\(chunkID) 区块截断") }
 
             if chunkID == "fmt " {
                 guard payloadEnd - payloadStart >= 16 else {
-                    throw AudioError.invalidWAV("fmt 区块过短")
+                    throw AudioError.corruptedWAV("fmt 区块过短")
                 }
                 audioFormat = data.readUInt16LE(at: payloadStart)
                 channels = data.readUInt16LE(at: payloadStart + 2)
@@ -114,6 +139,9 @@ public enum AudioFormat {
                         "仅支持 16kHz 单声道 16-bit PCM WAV（当前：format=\(audioFormat), ch=\(channels), rate=\(sampleRate), bits=\(bitsPerSample)）"
                     )
                 }
+                guard chunkSize.isMultiple(of: bytesPerSample) else {
+                    throw AudioError.corruptedWAV("PCM 样本不完整")
+                }
                 return data.subdata(in: payloadStart..<payloadEnd)
             }
 
@@ -124,52 +152,91 @@ public enum AudioFormat {
     }
 }
 
-/// Incremental WAV writer that streams PCM chunks directly to disk so long recordings are never lost.
+/// Incremental PCM writer. Finalization reports both earlier write errors and close failures.
 public final class WAVWriter: @unchecked Sendable {
     public let url: URL
     private let handle: FileHandle
     private var bytesWritten: UInt64 = 0
     private var closed = false
+    private var writeError: AudioError?
     private let lock = NSLock()
 
-    public init(url: URL) throws {
+    public convenience init(url: URL) throws {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            // Exclusive creation prevents truncating an existing recording or following a symlink.
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            do {
+                let attributes = try fm.attributesOfItem(atPath: url.path)
+                guard attributes[.posixPermissions] as? Int == 0o600 else {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try handle.write(contentsOf: AudioFormat.makeWAVHeader(dataByteCount: 0))
+            } catch {
+                // Only clean up the file we successfully created with O_EXCL.
+                try? handle.close()
+                try? fm.removeItem(at: url)
+                throw error
+            }
+            self.init(url: url, handle: handle)
+        } catch {
+            throw AudioError.ioFailed("创建 WAV 失败：\(error.localizedDescription)")
+        }
+    }
+
+    package init(url: URL, handle: FileHandle) {
         self.url = url
-        let parent = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: url.path, contents: AudioFormat.makeWAVHeader(dataByteCount: 0))
-        self.handle = try FileHandle(forUpdating: url)
-        try self.handle.seekToEnd()
+        self.handle = handle
     }
 
     public func append(_ pcmChunk: Data) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed, !pcmChunk.isEmpty else { return }
-        try? handle.write(contentsOf: pcmChunk)
-        bytesWritten += UInt64(pcmChunk.count)
+        lock.withLock {
+            guard !closed, writeError == nil, !pcmChunk.isEmpty else { return }
+            guard UInt64(pcmChunk.count) <= UInt64(UInt32.max - 36) - bytesWritten else {
+                writeError = .ioFailed("WAV 超过 RIFF 长度上限")
+                return
+            }
+            do {
+                try handle.write(contentsOf: pcmChunk)
+                bytesWritten += UInt64(pcmChunk.count)
+            } catch {
+                writeError = .ioFailed("追加 PCM 失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     public var durationSeconds: Double {
-        lock.lock()
-        defer { lock.unlock() }
-        return Double(bytesWritten) / Double(AudioFormat.bytesPerSecond)
+        lock.withLock { Double(bytesWritten) / Double(AudioFormat.bytesPerSecond) }
     }
 
-    public func close() {
+    /// Synchronous and idempotent, including rethrowing the first failure on repeated close.
+    public func close() throws {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed else { return }
-        closed = true
-        let clampedSize = UInt32(min(bytesWritten, UInt64(UInt32.max - 36)))
-        let header = AudioFormat.makeWAVHeader(dataByteCount: clampedSize)
-        try? handle.seek(toOffset: 0)
-        try? handle.write(contentsOf: header)
-        try? handle.synchronize()
-        try? handle.close()
+        if !closed {
+            closed = true
+            do {
+                try handle.seek(toOffset: 0)
+                try handle.write(contentsOf: AudioFormat.makeWAVHeader(dataByteCount: UInt32(bytesWritten)))
+                try handle.synchronize()
+            } catch {
+                writeError = writeError ?? .ioFailed("回写或同步 WAV 失败：\(error.localizedDescription)")
+            }
+            do {
+                try handle.close()
+            } catch {
+                writeError = writeError ?? .ioFailed("关闭 WAV 失败：\(error.localizedDescription)")
+            }
+        }
+        if let writeError { throw writeError }
     }
 
     deinit {
-        close()
+        try? close()
     }
 }
 

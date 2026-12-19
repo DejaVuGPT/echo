@@ -11,10 +11,9 @@ public enum PolishError: Error, LocalizedError {
         case .missingAPIKey(let env):
             return "未配置润色 LLM API Key（请在 ~/.config/echo/config.json 填写 llm.apiKey 或设置环境变量 \(env)）"
         case .invalidEndpoint(let url):
-            return "无效的 LLM 接口地址：\(url)"
+            return "无效的 LLM 接口地址：\(ErrorSanitizer.endpointSummary(url))"
         case .httpError(let status, let body):
-            let preview = body.prefix(200)
-            return "润色接口返回 HTTP \(status)：\(preview)"
+            return "润色接口返回 HTTP \(status)：\(ErrorSanitizer.httpSummary(body))"
         case .emptyResponse:
             return "润色接口未返回有效文本"
         }
@@ -238,7 +237,7 @@ public enum RecentHistoryContext {
         excludeEntryID: String? = nil
     ) -> String? {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= maxRawChars else { return nil }
+        guard maxTotalChars > 0, !trimmed.isEmpty, trimmed.count <= maxRawChars else { return nil }
         guard let targetApp = baseAppName(from: activeApp) else { return nil }
 
         var matched: [String] = []
@@ -246,7 +245,7 @@ public enum RecentHistoryContext {
             if let excludeEntryID, entry.id == excludeEntryID { continue }
             let finishedAt = entry.createdAt.addingTimeInterval(max(0, entry.durationSeconds))
             let age = now.timeIntervalSince(finishedAt)
-            // Ignore future entries (e.g. during retryPolish on an older entry) or stale entries
+            // Allow up to 5 s of clock skew; exclude later recordings when retrying an older entry.
             if age < -5 { continue }
             if age > maxAgeSeconds { break }
 
@@ -381,37 +380,154 @@ public enum PromptBuilder {
     }
 }
 
+package struct LLMHTTPStream: Sendable {
+    package let statusCode: Int
+    package let contentType: String
+    package let chunks: AsyncThrowingStream<Data, Error>
+
+    package let cancel: @Sendable () -> Void
+
+    package init(
+        statusCode: Int, contentType: String, chunks: AsyncThrowingStream<Data, Error>,
+        cancel: @escaping @Sendable () -> Void = {}
+    ) {
+        self.statusCode = statusCode
+        self.contentType = contentType
+        self.chunks = chunks
+        self.cancel = cancel
+    }
+}
+
+package protocol LLMHTTPTransport: Sendable {
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream
+}
+
+private struct URLSessionLLMTransport: LLMHTTPTransport {
+    private static let sharedSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }()
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let (bytes, response) = try await Self.sharedSession.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
+            throw PolishError.emptyResponse
+        }
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let isSSE = contentType.lowercased().contains("text/event-stream")
+        let (chunks, continuation) = AsyncThrowingStream<Data, Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(32)
+        )
+        let reader = Task {
+            do {
+                var chunk = Data()
+                for try await byte in bytes {
+                    chunk.append(byte)
+                    if chunk.count == 4096 || (isSSE && byte == 0x0A) {
+                        try await Self.send(chunk, to: continuation)
+                        chunk = Data()
+                    }
+                }
+                if !chunk.isEmpty { try await Self.send(chunk, to: continuation) }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        let cancel: @Sendable () -> Void = { [task = bytes.task] in
+            reader.cancel()
+            task.cancel()
+        }
+        continuation.onTermination = { _ in cancel() }
+        return LLMHTTPStream(statusCode: http.statusCode, contentType: contentType, chunks: chunks, cancel: cancel)
+    }
+
+    private static func send(_ chunk: Data, to continuation: AsyncThrowingStream<Data, Error>.Continuation) async throws {
+        // bufferingOldest rejects the new chunk when full. Retry it before pulling more bytes.
+        while true {
+            switch continuation.yield(chunk) {
+            case .enqueued: return
+            case .dropped: try await Task.sleep(for: .milliseconds(1))
+            case .terminated: throw CancellationError()
+            @unknown default: throw URLError(.unknown)
+            }
+        }
+    }
+}
+
+package struct SSELineBuffer {
+    private var pending: [UInt8] = []
+
+    package init() {}
+
+    package mutating func append(_ chunk: Data) -> [String] {
+        var lines: [String] = []
+        for byte in chunk {
+            if byte == 0x0A {
+                lines.append(takeLine())
+            } else {
+                pending.append(byte)
+            }
+        }
+        return lines
+    }
+
+    package mutating func finish() -> String? {
+        pending.isEmpty ? nil : takeLine()
+    }
+
+    private mutating func takeLine() -> String {
+        if pending.last == 0x0D { pending.removeLast() }
+        defer { pending.removeAll(keepingCapacity: true) }
+        return String(decoding: pending, as: UTF8.self)
+    }
+}
+
+package enum SSEEvent: Sendable, Equatable {
+    case delta(String)
+    case done
+    case ignore
+}
+
 public enum SSEChunkParser {
-    /// Parses one SSE `data: ...` line from OpenAI-compatible streaming responses.
-    /// Returns extracted `delta.content` text (ignoring `reasoning` / `reasoning_content`), or nil if none/done.
+    /// Returns visible content only, preserving the original nil result for [DONE] and reasoning.
     public static func extractDeltaContent(from line: String) -> String? {
+        guard case .delta(let content) = parse(line) else { return nil }
+        return content
+    }
+
+    package static func parse(_ line: String) -> SSEEvent {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("data:") else { return nil }
+        guard trimmed.hasPrefix("data:") else { return .ignore }
         let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload.isEmpty || payload == "[DONE]" { return nil }
+        if payload == "[DONE]" { return .done }
 
         guard let data = payload.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
               let first = choices.first
         else {
-            return nil
+            return .ignore
         }
 
         if let delta = first["delta"] as? [String: Any],
            let content = delta["content"] as? String {
-            return content
+            return .delta(content)
         }
         if let message = first["message"] as? [String: Any],
            let content = message["content"] as? String {
-            return content
+            return .delta(content)
         }
-        return nil
+        return .ignore
     }
 }
 
-private final class ChunkProgressTracker: @unchecked Sendable {
-    private let lock = NSLock()
+private actor ChunkProgressTracker {
+    private var generatedChars = 0
     private let totalSourceChars: Int
     private let chunkCount: Int
     private var buffers: [String]
@@ -426,53 +542,49 @@ private final class ChunkProgressTracker: @unchecked Sendable {
     }
 
     func append(_ piece: String, forChunk index: Int) {
-        guard !piece.isEmpty else { return }
-        lock.lock()
+        guard !piece.isEmpty, !Task.isCancelled else { return }
         buffers[index] += piece
-        let snapshot = makeProgressLocked(preferredChunk: index)
-        lock.unlock()
-        onProgress?(snapshot)
+        publish(preferredChunk: index)
     }
 
     func markCompleted(chunk index: Int, finalText: String) {
-        lock.lock()
+        guard !Task.isCancelled else { return }
         buffers[index] = finalText
         completedSet.insert(index)
-        let snapshot = makeProgressLocked(preferredChunk: index)
-        lock.unlock()
-        onProgress?(snapshot)
+        publish(preferredChunk: index)
     }
 
-    private func makeProgressLocked(preferredChunk: Int) -> PolishProgress {
-        let totalGen = buffers.reduce(0) { $0 + $1.count }
+    // Serialize mutation and callback together. Stripping tags or whitespace can shrink a final chunk.
+    private func publish(preferredChunk: Int) {
+        generatedChars = max(generatedChars, buffers.reduce(0) { $0 + $1.count })
         let preview = buffers[preferredChunk].isEmpty
             ? (buffers.last(where: { !$0.isEmpty }) ?? "")
             : buffers[preferredChunk]
-        return PolishProgress(
-            generatedChars: totalGen,
+        onProgress?(PolishProgress(
+            generatedChars: generatedChars,
             totalSourceChars: totalSourceChars,
             previewText: preview,
             chunkCount: chunkCount,
             completedChunks: completedSet.count
-        )
+        ))
     }
 }
 
 public final class OpenAICompatiblePolisher: Sendable {
-    private static let sharedSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 300
-        cfg.httpMaximumConnectionsPerHost = 6
-        return URLSession(configuration: cfg)
-    }()
-
     private let config: LLMConfig
     private let vocab: Vocab
+    private let transport: any LLMHTTPTransport
 
     public init(config: LLMConfig, vocab: Vocab) {
         self.config = config
         self.vocab = vocab
+        self.transport = URLSessionLLMTransport()
+    }
+
+    package init(config: LLMConfig, vocab: Vocab, transport: any LLMHTTPTransport) {
+        self.config = config
+        self.vocab = vocab
+        self.transport = transport
     }
 
     public static func buildRequestBody(
@@ -540,6 +652,21 @@ public final class OpenAICompatiblePolisher: Sendable {
         recentHistory: String? = nil,
         onProgress: (@Sendable (PolishProgress) -> Void)? = nil
     ) async throws -> PolishResult {
+        try Task.checkCancellation()
+        do {
+            let result = try await performPolish(rawTranscript, activeApp, recentHistory, onProgress)
+            try Task.checkCancellation()
+            return result
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            throw error
+        }
+    }
+
+    private func performPolish(
+        _ rawTranscript: String, _ activeApp: String?, _ recentHistory: String?,
+        _ onProgress: (@Sendable (PolishProgress) -> Void)?
+    ) async throws -> PolishResult {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return PolishResult(text: "", latencyMs: 0, skipped: true, chunkCount: 1)
@@ -554,8 +681,11 @@ public final class OpenAICompatiblePolisher: Sendable {
         }
 
         let cleanBase = config.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(cleanBase)/chat/completions") else {
-            throw PolishError.invalidEndpoint(config.baseUrl)
+        guard let url = URL(string: "\(cleanBase)/chat/completions", encodingInvalidCharacters: false),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else {
+            throw PolishError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.baseUrl, apiKey: apiKey))
         }
 
         let chunks = TranscriptChunker.split(
@@ -598,7 +728,7 @@ public final class OpenAICompatiblePolisher: Sendable {
             var nextIndex = 0
 
             func enqueueNext() {
-                guard nextIndex < chunks.count else { return }
+                guard !Task.isCancelled, nextIndex < chunks.count else { return }
                 let chunk = chunks[nextIndex]
                 nextIndex += 1
                 group.addTask { [self] in
@@ -619,11 +749,13 @@ public final class OpenAICompatiblePolisher: Sendable {
             }
 
             while let (idx, text) = try await group.next() {
+                try Task.checkCancellation()
                 orderedResults[idx] = text
                 enqueueNext()
             }
         }
 
+        try Task.checkCancellation()
         let combined = orderedResults
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -663,54 +795,74 @@ public final class OpenAICompatiblePolisher: Sendable {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
-        let (bytes, response) = try await Self.sharedSession.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw PolishError.emptyResponse
-        }
-
-        if http.statusCode != 200 {
+        let response = try await transport.stream(for: request)
+        defer { response.cancel() }
+        try Task.checkCancellation()
+        guard response.statusCode == 200 else {
             var errorBody = Data()
-            for try await byte in bytes {
-                errorBody.append(byte)
-                if errorBody.count >= 4096 { break }
+            for try await data in response.chunks {
+                try Task.checkCancellation()
+                errorBody.append(data.prefix(4096 - errorBody.count))
+                if errorBody.count == 4096 { break }
             }
-            let text = String(decoding: errorBody, as: UTF8.self)
-            throw PolishError.httpError(statusCode: http.statusCode, body: text)
+            try Task.checkCancellation()
+            let summary = ErrorSanitizer.httpSummary(
+                String(decoding: errorBody, as: UTF8.self), apiKey: apiKey, transcript: chunk.text
+            )
+            throw PolishError.httpError(statusCode: response.statusCode, body: summary)
         }
 
         var collected = ""
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.contains("text/event-stream") {
-            for try await line in bytes.lines {
-                try Task.checkCancellation()
-                if let piece = SSEChunkParser.extractDeltaContent(from: line) {
-                    collected += piece
-                    tracker.append(piece, forChunk: chunk.index)
-                }
+        if response.contentType.lowercased().contains("text/event-stream") {
+            try await consumeSSE(response.chunks) { piece in
+                collected += piece
+                await tracker.append(piece, forChunk: chunk.index)
             }
         } else {
             var fullData = Data()
-            for try await byte in bytes {
+            for try await data in response.chunks {
                 try Task.checkCancellation()
-                fullData.append(byte)
+                fullData.append(data)
             }
             if let obj = try? JSONSerialization.jsonObject(with: fullData) as? [String: Any],
                let choices = obj["choices"] as? [[String: Any]],
                let message = choices.first?["message"] as? [String: Any],
                let content = message["content"] as? String {
                 collected = content
-                tracker.append(content, forChunk: chunk.index)
+                await tracker.append(content, forChunk: chunk.index)
             }
         }
 
+        try Task.checkCancellation()
         let cleaned = stripWrappingTranscriptTags(collected)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             throw PolishError.emptyResponse
         }
 
-        tracker.markCompleted(chunk: chunk.index, finalText: cleaned)
+        await tracker.markCompleted(chunk: chunk.index, finalText: cleaned)
         return cleaned
+    }
+
+    private func consumeSSE(
+        _ chunks: AsyncThrowingStream<Data, Error>,
+        onDelta: (String) async -> Void
+    ) async throws {
+        var buffer = SSELineBuffer()
+        for try await data in chunks {
+            try Task.checkCancellation()
+            for line in buffer.append(data) {
+                try Task.checkCancellation()
+                switch SSEChunkParser.parse(line) {
+                case .delta(let piece): await onDelta(piece)
+                case .done: return
+                case .ignore: continue
+                }
+            }
+        }
+        if let last = buffer.finish(), case .delta(let piece) = SSEChunkParser.parse(last) {
+            await onDelta(piece)
+        }
     }
 
     private func stripWrappingTranscriptTags(_ text: String) -> String {

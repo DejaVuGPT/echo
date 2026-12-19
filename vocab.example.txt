@@ -5,7 +5,7 @@
 # 常用项目与工具名
 Echo
 Wanda
-WandaBot
+Wanda Bot
 Wanda Cloud
 Paseo
 Antigravity
@@ -23,6 +23,6 @@ Ollama Cloud
 Typeless
 
 # 常见误听映射（错词 -> 正确词）
-Wander Bot -> WandaBot
+Wander Bot -> Wanda Bot
 AntiGravity -> Antigravity
 i link -> iLink

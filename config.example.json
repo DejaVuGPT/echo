@@ -18,7 +18,10 @@
     "reasoningEffort": "none",
     "temperature": 0.1,
     "timeoutSeconds": 120,
-    "minCharsToPolish": 4
+    "minCharsToPolish": 4,
+    "chunkPolishThresholdChars": 1200,
+    "chunkTargetChars": 850,
+    "maxConcurrentChunks": 3
   },
   "hotkey": {
     "key": "e",

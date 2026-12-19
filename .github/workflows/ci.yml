@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Show toolchain
+        run: |
+          sw_vers
+          swift --version
+          xcrun llvm-cov --version
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test EchoCore and enforce coverage
+        run: ./scripts/test-coverage.sh
+      - name: Test isolated benchmark
+        run: python3 -m unittest Tests/test_benchmark_samples.py
+      - name: Build CLI
+        run: swift build --product echo-cli
+      - name: Test CLI isolation and redaction
+        run: python3 -m unittest Tests/test_cli.py
+      - name: Package and verify Echo.app
+        run: ./scripts/build-app.sh

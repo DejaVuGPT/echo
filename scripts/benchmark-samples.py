@@ -1,195 +1,223 @@
 #!/usr/bin/env python3
-"""Batch A/B benchmark: replay Typeless .ogg/.wav samples through echo-cli and generate Markdown report."""
+"""Replay Typeless samples through a freshly built echo-cli, one private store per sample."""
+
+from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
-import re
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 FFMPEG_BIN = "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+FORMATS = (".ogg", ".wav", ".pcm", ".m4a", ".mp3")
+OUTCOMES = ("成功", "空转写", "ASR 失败", "润色失败", "回退原文")
 
 
-def convert_to_16k_wav(src: Path, dst: Path) -> None:
-    ffmpeg = FFMPEG_BIN if os.path.exists(FFMPEG_BIN) else "ffmpeg"
-    cmd = [
-        ffmpeg, "-nostdin", "-y", "-v", "error",
-        "-i", str(src),
-        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
-        str(dst),
-    ]
-    subprocess.run(cmd, check=True)
+def build_cli() -> Path:
+    subprocess.run(["swift", "build", "--product", "echo-cli"], cwd=REPO_ROOT, check=True)
+    bin_dir = subprocess.check_output(["swift", "build", "--show-bin-path"], cwd=REPO_ROOT, text=True)
+    return Path(bin_dir.strip()) / "echo-cli"
 
 
-def run_echo_replay(cli_bin: Path, wav_path: Path, fast: bool) -> dict:
-    cmd = [str(cli_bin), "replay"]
-    if fast:
-        cmd.append("--fast")
-    cmd.append(str(wav_path))
-
-    t0 = time.time()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    wall_ms = int((time.time() - t0) * 1000)
-
-    out = proc.stdout
-    asr_ms = None
-    polish_ms = None
-    raw_text = ""
-    polished_text = ""
-
-    m_asr = re.search(r"=== ASR 原文（收尾等待 (\d+) ms） ===\n([\s\S]*?)(?=\n=== 润色结果|\Z)", out)
-    if m_asr:
-        asr_ms = int(m_asr.group(1))
-        raw_text = m_asr.group(2).strip()
-
-    m_pol = re.search(r"=== 润色结果（耗时 (\d+) ms[^）]*） ===\n([\s\S]*?)(?=\n润色告警：|\Z)", out)
-    if m_pol:
-        polish_ms = int(m_pol.group(1))
-        polished_text = m_pol.group(2).strip()
-
-    return {
-        "returncode": proc.returncode,
-        "wall_ms": wall_ms,
-        "asr_ms": asr_ms,
-        "polish_ms": polish_ms,
-        "raw_text": raw_text,
-        "polished_text": polished_text,
-        "stderr": proc.stderr.strip(),
-    }
+def snapshot(config_path: Path | None) -> tuple[bytes, bytes]:
+    """Opt-in parameter snapshot. Never copy apiKey, custom credential sources or absolute vocab paths."""
+    if config_path is None:
+        return b"{}", b""
+    src = json.loads(config_path.read_text(encoding="utf-8"))
+    config = {"fallbackToRawOnPolishError": src.get("fallbackToRawOnPolishError", True)}
+    for section, fields, env_name, url_field in (
+        ("asr", ("provider", "endpoint", "model", "vadThreshold", "vadSilenceMs"),
+         "DASHSCOPE_API_KEY", "endpoint"),
+        ("llm", ("enabled", "baseUrl", "model", "disableThinking", "reasoningEffort", "temperature",
+                 "timeoutSeconds", "minCharsToPolish", "chunkPolishThresholdChars", "chunkTargetChars",
+                 "maxConcurrentChunks"), "OLLAMA_API_KEY", "baseUrl"),
+    ):
+        if section not in src:
+            continue
+        params = {k: src[section][k] for k in fields if k in src[section]}
+        url = urlsplit(params.get(url_field, ""))
+        if url.username is not None or url.fragment or any(k != "model" for k, _ in parse_qsl(url.query, keep_blank_values=True)):
+            raise ValueError(f"{section}: use a credential-free endpoint (only the model query is supported)")
+        config[section] = dict(params, apiKey="", apiKeyEnv=env_name)
+    vocab_path = src.get("vocabPath")
+    if not vocab_path or vocab_path == "~/.config/echo/vocab.txt":
+        vocab = config_path.parent / "vocab.txt"
+    else:
+        vocab = config_path.parent / Path(vocab_path).expanduser()
+    return json.dumps(config).encode(), vocab.read_bytes() if vocab.is_file() else b""
 
 
-def load_samples(samples_dir: Path, manifest_path: Path | None) -> list[dict]:
-    if manifest_path and manifest_path.exists():
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        rows = data if isinstance(data, list) else data.get("samples", [])
-        items = []
-        for idx, row in enumerate(rows, 1):
-            fname = row.get("audio_filename") or row.get("filename") or ""
-            audio = samples_dir / fname if fname else None
-            if not audio or not audio.exists():
-                audio_id = row.get("id") or ""
-                for ext in (".ogg", ".wav", ".pcm", ".m4a", ".mp3"):
-                    cand = samples_dir / f"{audio_id}{ext}"
-                    if cand.exists():
-                        audio = cand
-                        break
-            if audio and audio.exists():
-                items.append({
-                    "index": idx,
-                    "id": row.get("id") or audio.stem,
-                    "duration": row.get("duration"),
-                    "typeless_text": (row.get("refined_text") or "").strip(),
-                    "audio_path": audio,
-                })
-        return items
+def classify(code: int, entry: dict, stdout: str) -> str:
+    # A fallback is persisted as polish_failed even though replay exits successfully.
+    status = entry.get("status")
+    if not entry and code == 0 and stdout.rstrip().endswith("未识别出有效语音内容。"):
+        return "空转写"
+    if not entry.get("rawText", "").strip() or entry.get("asrWarning"):
+        return "ASR 失败"
+    if status == "polish_failed":
+        return "回退原文" if code == 0 else "润色失败"
+    if status == "raw_saved":
+        return "润色失败"
+    if code != 0 or status != "completed":
+        return "ASR 失败"
+    return "成功"
 
-    audio_files = sorted(
-        p for p in samples_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in {".ogg", ".wav", ".pcm", ".m4a", ".mp3"}
-    )
+
+def replay(cli: Path, src: Path, fast: bool, config: bytes, vocab: bytes) -> tuple[str, dict]:
+    with tempfile.TemporaryDirectory(prefix="echo-bench-") as tmp:
+        root = Path(tmp)
+        for name, data in (("config.json", config), ("vocab.txt", vocab)):
+            path = root / name
+            path.touch(mode=0o600)
+            path.write_bytes(data)
+        audio = src
+        if not src.is_file():
+            return "ASR 失败", {}
+        if src.suffix.lower() not in {".wav", ".pcm"}:
+            audio = root / "sample.wav"
+            ffmpeg = FFMPEG_BIN if os.path.exists(FFMPEG_BIN) else "ffmpeg"
+            subprocess.run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(src), "-ar", "16000",
+                            "-ac", "1", "-c:a", "pcm_s16le", str(audio)], check=True, capture_output=True)
+        # Save structured results only inside this sample's private ECHO_CONFIG_DIR.
+        cmd = [str(cli), "replay", "--save-history"]
+        if fast:
+            cmd.append("--fast")
+        cmd.append(str(audio))
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, ECHO_CONFIG_DIR=tmp))
+        # Read structured results instead of parsing transcript contents or reporting raw service errors.
+        history = root / "history" / "entries.jsonl"
+        entry = json.loads(history.read_text(encoding="utf-8")) if history.is_file() else {}
+        return classify(proc.returncode, entry, proc.stdout), entry
+
+
+def load_samples(samples_dir: Path, manifest: Path | None) -> list[dict]:
+    if manifest is None:
+        return [{"index": i, "name": p.name} for i, p in enumerate(sorted(
+            p for p in samples_dir.iterdir() if p.suffix.lower() in FORMATS
+        ), 1)]
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    rows = data if isinstance(data, list) else data["samples"]
     return [
-        {
-            "index": idx,
-            "id": p.stem,
-            "duration": None,
-            "typeless_text": "",
-            "audio_path": p,
-        }
-        for idx, p in enumerate(audio_files, 1)
+        {"index": i, "name": row.get("audio_filename") or row.get("filename") or "",
+         "id": row.get("id"), "duration": row.get("duration"),
+         "typeless_text": (row.get("refined_text") or "").strip()}
+        for i, row in enumerate(rows, 1)
     ]
+
+
+class RejectedSample(ValueError):
+    pass
+
+
+def resolve_sample(samples_root: Path, item: dict) -> Path:
+    # Check each candidate before testing existence. A rejected name must never fall
+    # through to a different file via the manifest ID.
+    names = [item["name"]] if item["name"] else []
+    if item.get("id"):
+        names.extend(f"{item['id']}{ext}" for ext in FORMATS)
+    for name in names:
+        try:
+            audio = samples_root / name
+            resolved = audio.resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RejectedSample from exc
+        if Path(name).is_absolute() or not resolved.is_relative_to(samples_root):
+            raise RejectedSample
+        if resolved.is_file():
+            return resolved
+    raise FileNotFoundError
+
+
+def write_report(path: Path, lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The default destination is shared /tmp. Publish a private file without following a stale symlink.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        report = Path(tmp) / "report.md"
+        report.touch(mode=0o600)
+        report.write_text("\n".join(lines), encoding="utf-8")
+        report.replace(path)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark Echo against Typeless audio samples")
-    parser.add_argument("samples_dir", nargs="?", default=os.path.expanduser("~/Sync/Typeless/samples"))
-    parser.add_argument("--manifest", default=None, help="Optional samples.json path")
-    parser.add_argument("--output", default=str(REPO_ROOT / "build" / "benchmark-report.md"))
+    parser = argparse.ArgumentParser(description="Benchmark Echo against Typeless samples (DASHSCOPE_API_KEY / OLLAMA_API_KEY)")
+    parser.add_argument("samples_dir", nargs="?", default="~/Sync/Typeless/samples")
+    parser.add_argument("--manifest", help="Optional samples.json path")
+    parser.add_argument("--config", help="Opt in to model/endpoint settings and vocab snapshot from config.json; keys come from environment only")
+    parser.add_argument("--output", default="/tmp/echo-benchmark-report.md", help="Private Markdown report (default: %(default)s)")
     parser.add_argument("--realtime", action="store_true", help="Stream at 1x realtime instead of 4x --fast")
-    parser.add_argument("--only", default="", help="Comma-separated 1-based sample indices, e.g. 7,8,13,16,17,19,20")
+    parser.add_argument("--only", help="Comma-separated 1-based sample indices, e.g. 7,8,13")
     parser.add_argument("--limit", type=int, default=0, help="Optional max number of samples")
+    parser.add_argument("--allow-failures", action="store_true", help="Exit successfully despite failed, empty or fallback samples")
     args = parser.parse_args()
 
-    samples_dir = Path(os.path.expanduser(args.samples_dir))
-    if not samples_dir.exists():
-        print(f"Samples directory not found: {samples_dir}", file=sys.stderr)
-        return 1
-
-    manifest = Path(os.path.expanduser(args.manifest)) if args.manifest else (samples_dir.parent / "samples.json")
-    if not manifest.exists():
-        manifest = samples_dir / "samples.json"
-
-    cli_bin = REPO_ROOT / ".build" / "debug" / "echo-cli"
-    if not cli_bin.exists():
-        subprocess.run(["swift", "build", "--product", "echo-cli"], cwd=REPO_ROOT, check=True)
-
-    items = load_samples(samples_dir, manifest if manifest.exists() else None)
-    if args.only.strip():
-        wanted = {int(x.strip()) for x in args.only.split(",") if x.strip().isdigit()}
+    samples_dir = Path(args.samples_dir).expanduser()
+    if not samples_dir.is_dir():
+        parser.error("Samples directory not found")
+    manifest = Path(args.manifest).expanduser() if args.manifest else next(
+        (p for p in (samples_dir.parent / "samples.json", samples_dir / "samples.json") if p.is_file()), None
+    )
+    samples_root = samples_dir.resolve()
+    items = load_samples(samples_root, manifest)
+    if args.only:
+        wanted = {int(x) for x in args.only.split(",")}
         items = [it for it in items if it["index"] in wanted]
     if args.limit > 0:
-        items = items[: args.limit]
+        items = items[:args.limit]
     if not items:
-        print("No audio samples found.", file=sys.stderr)
-        return 1
+        parser.error("No audio samples found")
 
-    report_lines = [
-        "# Echo vs Typeless 样本录音评测报告",
-        "",
-        f"样本目录：`{samples_dir}`，共 {len(items)} 条。",
-        "",
-    ]
+    config, vocab = snapshot(Path(args.config).expanduser() if args.config else None)
+    cli = build_cli()
+    counts = Counter()
+    details = []
+    latencies = {"asrLatencyMs": [], "polishLatencyMs": []}
+    for item in items:
+        start = time.monotonic()
+        name = "样本文件"
+        reason = ""
+        try:
+            src = resolve_sample(samples_root, item)
+            name = src.name
+            outcome, entry = replay(cli, src, not args.realtime, config, vocab)
+        except RejectedSample:
+            outcome, entry = "ASR 失败", {}
+            reason = "（路径越界拒绝：样本必须位于指定目录内）"
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            outcome, entry = "ASR 失败", {}
+        wall_ms = int((time.monotonic() - start) * 1000)
+        counts[outcome] += 1
+        print(f"[{item['index']}] {name}: {outcome}{reason}", flush=True)
+        for field, values in latencies.items():
+            if isinstance(entry.get(field), int):
+                values.append(entry[field])
+        duration = item.get("duration")
+        dur_str = f"{duration:.1f}s" if isinstance(duration, (int, float)) else "-"
+        details.extend([f"## 样本 {item['index']}：{name}（时长 {dur_str}）", "", f"- 状态：{outcome}{reason}",
+                        f"- 耗时：ASR 收尾 {entry.get('asrLatencyMs', '-')} ms / 润色 {entry.get('polishLatencyMs', '-')} ms / 总计 {wall_ms} ms"])
+        if item.get("typeless_text"):
+            details.append(f"- Typeless 原结果：{item['typeless_text']}")
+        details.extend([f"- Echo ASR 原文：{entry.get('rawText') or '(空)'}",
+                        f"- Echo 润色稿：{entry.get('polishedText') or '(空)'}", ""])
 
-    asr_latencies = []
-    polish_latencies = []
-
-    with tempfile.TemporaryDirectory(prefix="echo-bench-") as tmp:
-        tmp_dir = Path(tmp)
-        for item in items:
-            src = item["audio_path"]
-            print(f"[{item['index']}/{len(items)}] {src.name} ...", flush=True)
-            wav_path = tmp_dir / f"{item['index']:03d}.wav"
-            if src.suffix.lower() in {".wav", ".pcm"}:
-                wav_path = src
-            else:
-                convert_to_16k_wav(src, wav_path)
-
-            res = run_echo_replay(cli_bin, wav_path, fast=not args.realtime)
-            if res["asr_ms"] is not None:
-                asr_latencies.append(res["asr_ms"])
-            if res["polish_ms"] is not None:
-                polish_latencies.append(res["polish_ms"])
-
-            dur_str = f"{item['duration']:.1f}s" if isinstance(item["duration"], (int, float)) else "-"
-            report_lines.append(f"## 样本 {item['index']}：{src.name}（时长 {dur_str}）")
-            report_lines.append("")
-            report_lines.append(
-                f"- 耗时：ASR 收尾 {res['asr_ms']} ms / 润色 {res['polish_ms']} ms / 总计 {res['wall_ms']} ms"
-            )
-            if item["typeless_text"]:
-                report_lines.append(f"- Typeless 原结果：{item['typeless_text']}")
-            report_lines.append(f"- Echo ASR 原文：{res['raw_text'] or '(空)'}")
-            report_lines.append(f"- Echo 润色稿：{res['polished_text'] or '(空)'}")
-            if res["stderr"]:
-                report_lines.append(f"- 警告：`{res['stderr']}`")
-            report_lines.append("")
-
-    if asr_latencies or polish_latencies:
-        avg_asr = sum(asr_latencies) // max(1, len(asr_latencies))
-        avg_pol = sum(polish_latencies) // max(1, len(polish_latencies))
-        report_lines.insert(3, f"平均延迟：ASR 收尾 {avg_asr} ms，DeepSeek 润色 {avg_pol} ms。")
-        report_lines.insert(4, "")
-
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(report_lines), encoding="utf-8")
-    print(f"\nReport written to: {out_path}")
-    return 0
+    summary = " / ".join(f"{name} {counts[name]}" for name in OUTCOMES)
+    averages = [sum(times) // len(times) if times else "-" for times in latencies.values()]
+    output = Path(args.output).expanduser()
+    write_report(output, ["# Echo vs Typeless 样本录音评测报告", "", f"样本目录：`{samples_dir}`，共 {len(items)} 条。",
+                          "", summary, "", f"平均延迟：ASR 收尾 {averages[0]} ms，润色 {averages[1]} ms。", "", *details])
+    print(f"{summary}\nReport written to: {output}")
+    return 0 if args.allow_failures or counts["成功"] == len(items) else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+        print(f"Benchmark setup or report failed: {type(exc).__name__}", file=sys.stderr)
+        raise SystemExit(1)

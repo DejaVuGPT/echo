@@ -22,6 +22,7 @@ final class OverlayModel: ObservableObject {
     @Published var bars: [CGFloat] = Array(repeating: 0.0, count: OverlayModel.barCount)
     @Published var isReceivingVoice: Bool = false
     @Published var noAudioWarning: Bool = false
+    @Published var audioWarning: String?
     @Published var livePreview: String = ""
     @Published var polishingStage: PipelineStage? = nil
 
@@ -161,7 +162,9 @@ struct WaveformPillView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
 
-            if model.noAudioWarning {
+            if let warning = model.audioWarning {
+                Text(warning).font(.system(size: 11.5)).foregroundColor(.yellow)
+            } else if model.noAudioWarning {
                 HStack(spacing: 4) {
                     Image(systemName: "mic.slash.fill")
                         .font(.system(size: 11))
@@ -193,7 +196,7 @@ struct WaveformPillView: View {
                 .controlSize(.small)
                 .colorScheme(.dark)
 
-            Text(polishingStatusTitle)
+            Text(model.audioWarning ?? polishingStatusTitle)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .foregroundColor(.white.opacity(0.92))
                 .lineLimit(1)
@@ -205,7 +208,7 @@ struct WaveformPillView: View {
                     .foregroundColor(.white.opacity(0.55))
             }
             .buttonStyle(.plain)
-            .help("取消整理，保留 ASR 原文 (Esc)")
+            .help("取消转写或整理 (Esc)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -238,6 +241,8 @@ struct WaveformPillView: View {
                 return "收尾识别中…（已识别 \(liveChars) 字）"
             }
             return "收尾识别中…"
+        case .rawSaved(let entry):
+            return "原文已保存（\(entry.rawText.count) 字）"
         case .polishing(let p):
             let chunkTag = p.chunkCount > 1 ? "·\(p.chunkCount)段并发" : ""
             if p.generatedChars == 0 {

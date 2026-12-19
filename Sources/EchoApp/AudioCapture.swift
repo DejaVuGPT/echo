@@ -20,17 +20,8 @@ enum AudioCaptureError: Error, LocalizedError {
     }
 }
 
-/// Captures microphone audio via AVAudioEngine and converts to 16kHz mono 16-bit PCM chunks (~100ms).
-final class AudioCapture {
-    private let engine = AVAudioEngine()
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
-    private var chunkBuffer = Data()
-    private let chunkTargetBytes = 3200 // 100ms @ 16kHz 16-bit mono
-    private let lock = NSLock()
-    private var isRunning = false
-
-    static func currentInputDeviceName() -> String {
+enum AudioCapture {
+    private static func defaultInputDevice() -> AudioDeviceID? {
         var deviceID = AudioDeviceID(0)
         var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -46,10 +37,12 @@ final class AudioCapture {
             &dataSize,
             &deviceID
         )
-        guard status == noErr, deviceID != kAudioObjectUnknown else {
-            return "未知麦克风"
-        }
+        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        return deviceID
+    }
 
+    static func currentInputDeviceName() -> String {
+        guard let deviceID = defaultInputDevice() else { return "未知麦克风" }
         var name: CFString = "" as CFString
         var nameSize = UInt32(MemoryLayout<CFString>.size)
         var nameAddress = AudioObjectPropertyAddress(
@@ -84,108 +77,206 @@ final class AudioCapture {
         }
     }
 
-    func start(
-        onChunk: @escaping @Sendable (Data) -> Void,
-        onLevel: @escaping @Sendable (Float) -> Void
-    ) throws {
-        stop()
+    @MainActor
+    static func start(
+        onLevel: @escaping @Sendable (Float) -> Void,
+        onInterruption: @escaping @MainActor () -> Void
+    ) throws -> CaptureSession {
+        guard defaultInputDevice() != nil else { throw AudioCaptureError.invalidInputFormat }
+        let session = CaptureSession(onLevel: onLevel, onInterruption: onInterruption)
+        try session.start()
+        return session
+    }
+}
 
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+/// Engine and observer lifetime are main-thread only. The tap shares only the locked converter state.
+final class CaptureSession: @unchecked Sendable {
+    let chunks: AsyncStream<Data>
+    private let onLevel: @Sendable (Float) -> Void
+    private let onInterruption: @MainActor () -> Void
+    @MainActor private var engine: AVAudioEngine?
+    @MainActor private var observer: NSObjectProtocol?
+    @MainActor private var hasTapInstalled = false
+
+    private let stateLock = NSLock()
+    private var stopped = false
+    private var conversionFailed = false
+    private var converter: AVAudioConverter?
+    private var targetFormat: AVAudioFormat?
+    private var chunkBuffer = Data()
+    private var chunkContinuation: AsyncStream<Data>.Continuation?
+    private let chunkTargetBytes = AudioFormat.bytesPerSecond / 10
+
+    fileprivate init(
+        onLevel: @escaping @Sendable (Float) -> Void,
+        onInterruption: @escaping @MainActor () -> Void
+    ) {
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        chunks = stream
+        chunkContinuation = continuation
+        self.onLevel = onLevel
+        self.onInterruption = onInterruption
+    }
+
+    @MainActor
+    fileprivate func start() throws {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let hardware = input.inputFormat(forBus: 0)
+        let source = input.outputFormat(forBus: 0)
+        guard hardware.sampleRate > 0, hardware.channelCount > 0,
+              source.sampleRate > 0, source.channelCount > 0 else {
             throw AudioCaptureError.invalidInputFormat
         }
-
-        guard let outFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Double(AudioFormat.sampleRate),
-            channels: AVAudioChannelCount(AudioFormat.channels),
-            interleaved: true
-        ) else {
+        guard let target = AVAudioFormat(
+            commonFormat: .pcmFormatInt16, sampleRate: Double(AudioFormat.sampleRate),
+            channels: AVAudioChannelCount(AudioFormat.channels), interleaved: true
+        ), let converter = AVAudioConverter(from: source, to: target) else {
             throw AudioCaptureError.converterCreationFailed
         }
 
-        guard let audioConverter = AVAudioConverter(from: hwFormat, to: outFormat) else {
-            throw AudioCaptureError.converterCreationFailed
+        self.engine = engine
+        stateLock.withLock {
+            self.converter = converter
+            targetFormat = target
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: source) { @Sendable [weak self] buffer, _ in
+            self?.process(buffer)
+        }
+        hasTapInstalled = true
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            // CoreAudio can post this notification from its own teardown path.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let engine = self.engine, !engine.isRunning else { return }
+                self.onInterruption()
+            }
         }
 
-        self.targetFormat = outFormat
-        self.converter = audioConverter
-        self.chunkBuffer.removeAll(keepingCapacity: true)
-
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.processBuffer(buffer, onChunk: onChunk, onLevel: onLevel)
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            stop(drainTail: false)
+            throw error
         }
-
-        engine.prepare()
-        try engine.start()
-        isRunning = true
     }
 
-    func stop(flush: ((Data) -> Void)? = nil) {
-        guard isRunning else { return }
-        isRunning = false
-        engine.inputNode.removeTap(onBus: 0)
+    /// Detect a disconnected device even if its notification is still queued on the main thread.
+    @MainActor
+    @discardableResult
+    func stop(drainTail: Bool) -> Bool {
+        guard let engine else { return true }
+        let wasRunning = engine.isRunning
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        // Never wait for CoreAudio while holding a lock needed by its tap.
+        if hasTapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            hasTapInstalled = false
+        }
         engine.stop()
 
-        lock.lock()
-        let remaining = chunkBuffer
-        chunkBuffer.removeAll()
-        lock.unlock()
-
-        if !remaining.isEmpty {
-            flush?(remaining)
+        let complete = stateLock.withLock {
+            stopped = true
+            if drainTail {
+                drainConverterLocked()
+                if !chunkBuffer.isEmpty { chunkContinuation?.yield(chunkBuffer) }
+            }
+            chunkBuffer.removeAll()
+            chunkContinuation?.finish()
+            chunkContinuation = nil
+            return !conversionFailed
         }
-        converter = nil
-        targetFormat = nil
+        engine.reset()
+        self.engine = nil
+        stateLock.withLock {
+            converter = nil
+            targetFormat = nil
+        }
+        return wasRunning && complete
     }
 
-    private func processBuffer(
-        _ inputBuffer: AVAudioPCMBuffer,
-        onChunk: @escaping @Sendable (Data) -> Void,
-        onLevel: @escaping @Sendable (Float) -> Void
-    ) {
-        guard let converter, let targetFormat else { return }
-
-        let ratio = targetFormat.sampleRate / inputBuffer.format.sampleRate
-        let outputCapacity = AVAudioFrameCount(Double(inputBuffer.frameLength) * ratio) + 64
-        guard let convertedBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputCapacity) else {
-            return
-        }
-
-        var consumed = false
-        var error: NSError?
-        let status = converter.convert(to: convertedBuffer, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
+    private func process(_ input: AVAudioPCMBuffer) {
+        guard input.frameLength > 0 else { return }
+        let pcm: Data? = stateLock.withLock {
+            guard !stopped, !conversionFailed, let converter, let targetFormat else { return nil }
+            guard input.format == converter.inputFormat else {
+                conversionFailedLocked()
                 return nil
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return inputBuffer
+            let ratio = targetFormat.sampleRate / input.format.sampleRate
+            let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 64
+            guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+                conversionFailedLocked()
+                return nil
+            }
+
+            var consumed = false
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { _, status in
+                guard !consumed else {
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                status.pointee = .haveData
+                return input
+            }
+            guard status != .error, error == nil else {
+                conversionFailedLocked()
+                return nil
+            }
+            return appendLocked(output)
         }
+        if let pcm { onLevel(AudioFormat.rmsLevel(pcm16Data: pcm)) }
+    }
 
-        guard status != .error, error == nil, convertedBuffer.frameLength > 0 else { return }
-        guard let int16Ptr = convertedBuffer.int16ChannelData?[0] else { return }
+    private func conversionFailedLocked() {
+        conversionFailed = true
+        guard !stopped else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine != nil else { return }
+            self.onInterruption()
+        }
+    }
 
-        let byteCount = Int(convertedBuffer.frameLength) * AudioFormat.bytesPerSample
-        let pcmData = Data(bytes: int16Ptr, count: byteCount)
+    private func drainConverterLocked() {
+        guard let converter, let targetFormat, !conversionFailed else { return }
+        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 1600) else {
+            conversionFailed = true
+            return
+        }
+        while true {
+            output.frameLength = 0
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { _, status in
+                status.pointee = .endOfStream
+                return nil
+            }
+            guard status != .error, error == nil else {
+                conversionFailed = true
+                return
+            }
+            // The final call can still carry samples, even when returning endOfStream.
+            _ = appendLocked(output)
+            if status == .endOfStream || output.frameLength == 0 || conversionFailed { return }
+        }
+    }
 
-        let level = AudioFormat.rmsLevel(pcm16Data: pcmData)
-        onLevel(level)
-
-        var readyChunks: [Data] = []
-        lock.lock()
-        chunkBuffer.append(pcmData)
+    private func appendLocked(_ buffer: AVAudioPCMBuffer) -> Data? {
+        guard buffer.frameLength > 0 else { return nil }
+        guard let samples = buffer.int16ChannelData?[0] else {
+            conversionFailedLocked()
+            return nil
+        }
+        let pcm = Data(bytes: samples, count: Int(buffer.frameLength) * AudioFormat.bytesPerSample)
+        chunkBuffer.append(pcm)
         while chunkBuffer.count >= chunkTargetBytes {
-            readyChunks.append(chunkBuffer.prefix(chunkTargetBytes))
+            chunkContinuation?.yield(chunkBuffer.prefix(chunkTargetBytes))
             chunkBuffer.removeFirst(chunkTargetBytes)
         }
-        lock.unlock()
-
-        for chunk in readyChunks {
-            onChunk(chunk)
-        }
+        return pcm
     }
 }

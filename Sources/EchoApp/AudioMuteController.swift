@@ -34,16 +34,22 @@ final class AudioMuteController {
     }
 
     /// Cancels any pending mute and restores output channels that Echo muted.
-    func restoreIfNeeded() {
+    @discardableResult
+    func restoreIfNeeded() -> Bool {
         pendingMuteWorkItem?.cancel()
         pendingMuteWorkItem = nil
 
-        guard let state = savedState else { return }
-        savedState = nil
-
-        for element in state.mutedElements {
-            _ = Self.setMute(false, deviceID: state.deviceID, element: element)
+        guard let state = savedState else { return true }
+        var pending = state.mutedElements
+        for _ in 0..<2 {
+            pending.removeAll { Self.setMute(false, deviceID: state.deviceID, element: $0) }
+            if pending.isEmpty {
+                savedState = nil
+                return true
+            }
         }
+        savedState = SavedMuteState(deviceID: state.deviceID, mutedElements: pending)
+        return false
     }
 
     private func applyMuteNow() {
