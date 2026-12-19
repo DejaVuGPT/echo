@@ -13,6 +13,78 @@ private struct TestTransport: LLMHTTPTransport {
     }
 }
 
+private struct FixedHTTP: LLMHTTPTransport {
+    var status = 200
+    var contentType = "application/json"
+    var body = ""
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            for byte in body.utf8 { continuation.yield(Data([byte])) }
+            continuation.finish()
+        }
+        return LLMHTTPStream(statusCode: status, contentType: contentType, chunks: chunks)
+    }
+}
+
+private final class ProgressLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [PolishProgress] = []
+    var snapshots: [PolishProgress] { lock.withLock { values } }
+    func append(_ value: PolishProgress) { lock.withLock { values.append(value) } }
+}
+
+private final class ControlledHTTP: LLMHTTPTransport, @unchecked Sendable {
+    typealias Stream = AsyncThrowingStream<Data, Error>
+    private let lock = NSLock()
+    private var pending: [String: Stream.Continuation] = [:]
+    private var peak = 0
+    private var requests = 0
+    var active: Set<String> { lock.withLock { Set(pending.keys) } }
+    var maximum: Int { lock.withLock { peak } }
+    var count: Int { lock.withLock { requests } }
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        guard let messages = json?["messages"] as? [[String: String]],
+              let content = messages.last?["content"],
+              let marker = content.components(separatedBy: "<transcript>\n").last?.first else {
+            throw TestFailure(description: "invalid chunk request")
+        }
+        let id = String(marker)
+        let (chunks, continuation) = Stream.makeStream()
+        lock.withLock {
+            pending[id] = continuation
+            peak = max(peak, pending.count)
+            requests += 1
+        }
+        return LLMHTTPStream(statusCode: 200, contentType: "text/event-stream", chunks: chunks) { [self] in
+            let removed = lock.withLock { pending.removeValue(forKey: id) }
+            removed?.finish()
+        }
+    }
+
+    func complete(_ id: String) {
+        let response = #"data: {"choices":[{"delta":{"content":"  <transcript>\#(id)整理</transcript>  "}}]}"#
+        // Leave the connection open: [DONE] must stop consumption and close the reader itself.
+        let stream = lock.withLock { pending[id] }
+        stream?.yield(Data((response + "\r\ndata: [DONE]\n").utf8))
+    }
+
+    func fail(_ id: String) {
+        let stream = lock.withLock { pending[id] }
+        stream?.finish(throwing: URLError(.networkConnectionLost))
+    }
+
+    static let source = ["甲", "乙", "丙", "丁"].map { String(repeating: $0, count: 199) + "。" }.joined()
+
+    func polisher() -> OpenAICompatiblePolisher {
+        let config = LLMConfig(apiKey: "fixture", chunkPolishThresholdChars: 200,
+                               chunkTargetChars: 200, maxConcurrentChunks: 2)
+        return OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: self)
+    }
+}
+
 extension TestRunner {
     func polisherTests() async {
         await runTest("promptBuilderFencesTranscriptAndIncludesVocab") {
@@ -262,6 +334,175 @@ extension TestRunner {
             } catch let error as URLError {
                 try expect(error.code == .networkConnectionLost, "unexpected transport error")
             }
+        }
+
+        await runTest("polishSkipAndConfigurationErrors") {
+            let http = ControlledHTTP()
+            let missing = "ECHO_UNSET_\(UUID())"
+            for (text, enabled, expected) in [("  \n", true, ""), (" 测试 ", true, "测试"), ("不应调用网络", false, "不应调用网络")] {
+                let config = LLMConfig(enabled: enabled, apiKeyEnv: missing)
+                let result = try await OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
+                    .polish(rawTranscript: text)
+                try expect(result.skipped && result.text == expected && result.latencyMs == 0, "skip mismatch")
+            }
+            for config in [
+                LLMConfig(apiKeyEnv: missing),
+                LLMConfig(baseUrl: "relative/path", apiKey: "fixture"),
+                LLMConfig(baseUrl: "file:///tmp", apiKey: "fixture")
+            ] {
+                do {
+                    _ = try await OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
+                        .polish(rawTranscript: "配置错误测试")
+                    throw TestFailure(description: "invalid LLM configuration accepted")
+                } catch let error as PolishError {
+                    switch error {
+                    case .missingAPIKey(let env):
+                        try expect(env == missing && error.localizedDescription.contains(missing), "missing key hint")
+                    case .invalidEndpoint(let endpoint):
+                        try expect(endpoint == config.baseUrl && error.localizedDescription.contains("无效"), "endpoint hint")
+                    default: throw TestFailure(description: "unexpected config error")
+                    }
+                }
+            }
+            try expect(http.count == 0, "skip or invalid configuration reached transport")
+        }
+
+        await runTest("polishJSONAndSSEFinalLine") {
+            let json = #"{"choices":[{"message":{"content":"  <transcript>你好🙂</transcript>  "}}]}"#
+            let sse = #"data: {"choices":[{"message":{"content":"你好🙂"}}]}"#
+            for http in [FixedHTTP(body: json), FixedHTTP(contentType: "Text/Event-Stream; charset=UTF-8", body: sse)] {
+                let log = ProgressLog()
+                let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(), transport: http)
+                let result = try await polisher.polish(rawTranscript: "离线测试原文") { log.append($0) }
+                try expect(result.text == "你好🙂" && !result.skipped, "JSON or unterminated SSE response lost")
+                try expect(log.snapshots.last?.completedChunks == 1, "single chunk not completed")
+            }
+            for http in [FixedHTTP(), FixedHTTP(body: "{}"), FixedHTTP(contentType: "text/event-stream", body: "data: [DONE]\n")] {
+                do {
+                    _ = try await OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(), transport: http)
+                        .polish(rawTranscript: "离线测试原文")
+                    throw TestFailure(description: "accepted an empty response")
+                } catch PolishError.emptyResponse {
+                    try expect(!PolishError.emptyResponse.localizedDescription.isEmpty, "missing empty response hint")
+                }
+            }
+        }
+
+        await runTest("polishHTTPErrorSanitization") {
+            let sensitive = "Bearer example-credential sk-" + "fake_test_value api_key=untrusted fixture-value"
+            let nested: [String: Any] = [
+                "error": [
+                    "type": "rate_limit", "code": 429,
+                    "message": "slow down \(sensitive) " + String(repeating: "长", count: 200)
+                ],
+                "transcript": "私密口述"
+            ]
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: nested), as: UTF8.self)
+            for (status, body) in [
+                (429, json), (401, sensitive), (502, "<html>私密口述</html>"),
+                (503, String(repeating: "私密口述", count: 1500)),
+                (500, #"{"error":{"message":"invalid <transcript>私密口述</transcript>"}}"#),
+                (400, #"{"error":{"message":"invalid input: 离线测试原文"}}"#)
+            ] {
+                let http = FixedHTTP(status: status, body: body)
+                let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture-value"), vocab: Vocab(), transport: http)
+                do {
+                    _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                    throw TestFailure(description: "HTTP error accepted")
+                } catch let error as PolishError {
+                    guard case .httpError(let code, let summary) = error else {
+                        throw TestFailure(description: "wrong HTTP error")
+                    }
+                    try expect(code == status && !summary.isEmpty && summary.count <= 120, "bad summary length")
+                    for forbidden in ["Bearer", "example-credential", "sk-", "fake_test_value", "untrusted", "fixture-value", "私密口述", "离线测试原文"] {
+                        try expect(!summary.contains(forbidden) && !error.localizedDescription.contains(forbidden),
+                                   "sensitive text escaped into HTTP error")
+                    }
+                    try expect(error.localizedDescription.contains(String(status)), "HTTP status missing")
+                    if status == 429 {
+                        try expect(summary.contains("rate_limit") && summary.contains("429") &&
+                                   summary.contains("slow down") && summary.hasSuffix("…"), "lost JSON diagnostics")
+                    }
+                }
+            }
+            let direct = PolishError.httpError(statusCode: 403, body: "Bearer example-credential")
+            try expect(!direct.localizedDescription.contains("example-credential"), "direct error description leaked")
+        }
+
+        await runTest("polishConcurrentLimitOrderingProgressAndDone") {
+            let http = ControlledHTTP()
+            let log = ProgressLog()
+            let task = Task {
+                try await http.polisher().polish(rawTranscript: ControlledHTTP.source) { log.append($0) }
+            }
+            defer { task.cancel() }
+            try await eventually("first two chunks not running") { http.active == ["甲", "乙"] }
+            http.complete("乙")
+            try await eventually("third chunk did not replace second") { http.active == ["甲", "丙"] }
+            http.complete("丙")
+            try await eventually("fourth chunk did not replace third") { http.active == ["甲", "丁"] }
+            http.complete("丁")
+            http.complete("甲")
+            try await eventually("DONE left a reader open") { http.active.isEmpty }
+            let result = try await task.value
+            try expect(http.count == 4 && http.maximum == 2 && result.chunkCount == 4, "wrong concurrency limit")
+            try expect(result.text == "甲整理\n\n乙整理\n\n丙整理\n\n丁整理", "out-of-order completion reordered text")
+            let progress = log.snapshots
+            try expect(progress.first?.generatedChars == 0 && progress.last?.completedChunks == 4, "progress endpoints")
+            for (a, b) in zip(progress, progress.dropFirst()) {
+                try expect(b.generatedChars >= a.generatedChars && b.completedChunks >= a.completedChunks,
+                           "progress regressed after tag cleanup or concurrent completion")
+            }
+        }
+
+        await runTest("polishMultiChunkFailureAndCancellationCloseSiblings") {
+            for cancel in [false, true] {
+                let http = ControlledHTTP()
+                let task = Task { try await http.polisher().polish(rawTranscript: ControlledHTTP.source) }
+                defer { task.cancel() }
+                try await eventually("missing siblings") { http.active == ["甲", "乙"] }
+                if cancel { task.cancel() } else { http.fail("乙") }
+                try await eventually("sibling reader still open") { http.active.isEmpty }
+                do {
+                    _ = try await task.value
+                    throw TestFailure(description: "unexpected multi-chunk success")
+                } catch is CancellationError {
+                    try expect(cancel, "lost original failure")
+                } catch let error as URLError {
+                    try expect(!cancel && error.code == .networkConnectionLost, "wrong network failure")
+                }
+                try expect(http.count == 2, "launched more chunks after cancellation or failure")
+            }
+        }
+
+        await runTest("transcriptHardSlicesShortTailAndContextBoundaries") {
+            let runOn = String(repeating: "字", count: 503)
+            let hard = TranscriptChunker.split(runOn, thresholdChars: 200, targetChars: 200)
+            try expect(hard.map { $0.text.count } == [250, 253], "fixed slicing or tiny-tail merge failed")
+            try expect(hard.map(\.text).joined() == runOn && hard.last?.precedingContext?.count == 130, "bad hard context")
+            let unit = String(repeating: "句", count: 99) + "。"
+            let sentences = TranscriptChunker.split(String(repeating: unit, count: 4), thresholdChars: 200, targetChars: 200)
+            try expect(sentences.count == 2 && sentences.last?.precedingContext == unit, "context split inside sentence")
+            try expect(TranscriptChunker.split("  ").isEmpty, "empty text generated a chunk")
+        }
+
+        await runTest("recentHistoryClockSkewEmptyEntriesAndBudget") {
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            func entry(_ offset: TimeInterval, _ text: String) -> HistoryEntry {
+                HistoryEntry(createdAt: now.addingTimeInterval(offset), activeApp: "Echo", rawText: text)
+            }
+            let recent = RecentHistoryContext.build(
+                rawTranscript: "继续", activeApp: "echo - Window",
+                entries: [entry(6, "未来"), entry(5, "边界"), entry(3, "允许"), entry(-1, " \n\t ")],
+                now: now, maxItems: 4
+            )
+            try expect(recent == "允许\n边界", "five-second tolerance or empty entry filtering failed")
+            let longText = String(repeating: "前", count: 220) + "最后"
+            let bounded = RecentHistoryContext.build(rawTranscript: "短句", activeApp: "Echo",
+                                                     entries: [entry(-1, longText)], now: now)
+            try expect(bounded == String(longText.suffix(200)), "character budget did not preserve tail")
+            let empty = RecentHistoryContext.build(rawTranscript: " \n", activeApp: "Echo", entries: [entry(0, "前文")])
+            try expect(empty == nil, "blank transcript received context")
         }
     }
 }

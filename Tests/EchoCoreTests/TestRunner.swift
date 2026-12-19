@@ -15,6 +15,31 @@ func expect(
     }
 }
 
+func eventually(_ message: String, _ condition: () async -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while !(await condition()) {
+        guard ContinuousClock.now < deadline else { throw TestFailure(description: message) }
+        try await Task.sleep(for: .milliseconds(1))
+    }
+}
+
+// Deliberately non-cooperative: tests can deliver late completions after cancellation.
+actor TestGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    var waiting: Bool { !waiters.isEmpty }
+
+    func wait() async {
+        if !opened { await withCheckedContinuation { waiters.append($0) } }
+    }
+
+    func open() {
+        opened = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
+    }
+}
+
 @main
 final class TestRunner {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("echo-tests-\(UUID())", isDirectory: true)

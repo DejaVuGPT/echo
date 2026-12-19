@@ -11,7 +11,7 @@ public enum ASRError: Error, LocalizedError {
         case .missingAPIKey(let env):
             return "未配置百炼 ASR API Key（请在 ~/.config/echo/config.json 填写 asr.apiKey 或设置环境变量 \(env)）"
         case .invalidEndpoint(let url):
-            return "无效的 ASR WebSocket 地址：\(url)"
+            return "无效的 ASR WebSocket 地址：\(ErrorSanitizer.redact(url))"
         case .serverError(let code, let message):
             if let code, !code.isEmpty {
                 return "ASR 服务端报错 [\(code)]：\(message)"
@@ -258,34 +258,58 @@ private final class URLSessionRealtimeWebSocketTask: RealtimeWebSocketTask {
 
 /// Streaming client for Alibaba Cloud DashScope `qwen3-asr-flash-realtime` with auto-reconnect.
 public actor DashScopeRealtimeASR {
+    private enum ConnectionPhase {
+        case idle, connecting, configuring, ready, finishing, finished, cancelled
+    }
+
+    private static let sharedSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 3600
+        return URLSession(configuration: configuration)
+    }()
+
     private let config: ASRConfig
     private let corpusText: String
     private let webSocketFactory: @Sendable (URLRequest) -> any RealtimeWebSocketTask
     private let handshakeFallbackDelayMs: UInt64
-    private let updateConfirmTimeoutMs: UInt64 // Reserved for the session.updated confirmation phase.
+    private let updateConfirmTimeoutMs: UInt64
     private let reconnectBaseDelayMs: UInt64
     private let onUpdate: (@Sendable (String) -> Void)?
     private let onLog: (@Sendable (String) -> Void)?
 
+    private var phase: ConnectionPhase = .idle
+    private var connectionGeneration = 0
+    private var request: URLRequest?
     private var socketTask: (any RealtimeWebSocketTask)?
     private var receiveLoopTask: Task<Void, Never>?
-    private var handshakeFallbackTask: Task<Void, Never>?
-    private var accumulator = TranscriptAccumulator()
-    private var pendingChunks: [Data] = []
-    private var pendingBytes: Int = 0
-    private let maxPendingBytes = AudioFormat.bytesPerSecond * 10 // 10 seconds buffer during reconnect
-
-    private var isActive = false
-    private var isFinishing = false
-    private var isSocketConfigured = false
+    private var handshakeTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var updateAcknowledged = false
     private var reconnectCount = 0
-    private var lastServerError: String?
-    private var serverConfirmedFinish = false
-    // Count input not successfully sent, including overflow and any unflushed suffix at stop.
-    private var unsentAudioBytes = 0
+    private var accumulator = TranscriptAccumulator()
+    private var lastServerError: ASRError?
+    private var hasReceivedSessionFinished = false
     private var encounteredTransportError = false
-    private var finishContinuation: CheckedContinuation<Void, Never>?
-    private var configuredWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private var outboundQueue: [Data] = []
+    private var outboundBytes = 0
+    private var queueHead = 0
+    private let maxOutboundBytes = AudioFormat.bytesPerSecond * 10
+    private var droppedAudioBytes = 0
+    private var drainTask: Task<Void, Never>?
+    private var isDrainingOutbound: Bool { drainTask != nil }
+
+    // One stop operation spans reconnects. Individual callers have independent cancellation tokens.
+    private var finishStart: ContinuousClock.Instant?
+    private var finishDeadline: ContinuousClock.Instant?
+    private var readyDeadline: ContinuousClock.Instant?
+    private var timeoutTask: Task<Void, Never>?
+    private var finishWaiters: [UUID: CheckedContinuation<ASRResult, Error>] = [:]
+    private var terminalResult: Result<ASRResult, Error>?
 
     public init(
         config: ASRConfig,
@@ -293,13 +317,9 @@ public actor DashScopeRealtimeASR {
         onUpdate: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
-        let urlConfig = URLSessionConfiguration.default
-        urlConfig.timeoutIntervalForRequest = 30
-        urlConfig.timeoutIntervalForResource = 3600
-        let session = URLSession(configuration: urlConfig)
         self.init(
             config: config, corpusText: corpusText, onUpdate: onUpdate, onLog: onLog,
-            webSocketFactory: { URLSessionRealtimeWebSocketTask(session.webSocketTask(with: $0)) },
+            webSocketFactory: { URLSessionRealtimeWebSocketTask(Self.sharedSession.webSocketTask(with: $0)) },
             handshakeFallbackDelayMs: 250, updateConfirmTimeoutMs: 500, reconnectBaseDelayMs: 300
         )
     }
@@ -325,300 +345,360 @@ public actor DashScopeRealtimeASR {
     }
 
     public func start() async throws {
+        try Task.checkCancellation()
+        guard phase == .idle || phase == .cancelled || phase == .finished else { return }
         let key = config.resolvedAPIKey()
-        guard !key.isEmpty else {
-            throw ASRError.missingAPIKey(config.apiKeyEnv)
-        }
-        guard URL(string: config.endpoint) != nil else {
+        guard !key.isEmpty else { throw ASRError.missingAPIKey(config.apiKeyEnv) }
+        guard let url = URL(string: config.endpoint, encodingInvalidCharacters: false),
+              ["ws", "wss"].contains(url.scheme?.lowercased() ?? ""),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
             throw ASRError.invalidEndpoint(config.endpoint)
         }
 
-        isActive = true
-        isFinishing = false
         accumulator = TranscriptAccumulator()
+        outboundQueue.removeAll()
+        outboundBytes = 0
         reconnectCount = 0
         lastServerError = nil
-        serverConfirmedFinish = false
-        unsentAudioBytes = 0
+        hasReceivedSessionFinished = false
         encounteredTransportError = false
-
-        try await openSocket(apiKey: key)
+        droppedAudioBytes = 0
+        finishStart = nil
+        finishDeadline = nil
+        readyDeadline = nil
+        terminalResult = nil
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
+        openSocket(request)
     }
+
+    public var currentLiveCharCount: Int { accumulator.liveText.count }
 
     public func sendAudioChunk(_ pcmChunk: Data) async {
-        guard isActive, !isFinishing, !pcmChunk.isEmpty else { return }
-        unsentAudioBytes += pcmChunk.count
-
-        if isSocketConfigured, let socket = socketTask {
-            await sendRawAudio(pcmChunk, on: socket)
-        } else {
-            enqueuePending(pcmChunk)
+        guard !pcmChunk.isEmpty, finishStart == nil else { return }
+        guard phase == .connecting || phase == .configuring || phase == .ready else {
+            if phase == .finished { droppedAudioBytes += pcmChunk.count }
+            return
         }
+        outboundQueue.append(pcmChunk)
+        outboundBytes += pcmChunk.count
+        while outboundBytes > maxOutboundBytes {
+            droppedAudioBytes += removeHead()
+        }
+        startDrainIfNeeded()
     }
 
-    public var currentLiveCharCount: Int {
-        accumulator.liveText.count
+    @discardableResult
+    private func removeHead() -> Int {
+        let count = outboundQueue.removeFirst().count
+        outboundBytes -= count
+        queueHead += 1
+        return count
     }
 
-    public func finish(waitTimeoutSeconds: Double = 6.0) async throws -> ASRResult {
-        let stopStart = Date()
-        isFinishing = true
-
-        // If user stopped immediately after pressing start while WebSocket is still handshaking,
-        // wait briefly for session.update + pendingChunks flush before closing out.
-        if !isSocketConfigured, isActive, socketTask != nil {
-            await waitForSocketConfigured(timeoutSeconds: 1.8)
-        }
-
-        if isSocketConfigured, let socket = socketTask {
-            // Send 320ms trailing silence so server_vad cleanly closes the final word
-            let silence = Data(repeating: 0, count: (AudioFormat.bytesPerSecond * 320) / 1000)
-            await sendRawAudio(silence, on: socket, isPadding: true)
-
-            do {
-                try await socket.sendText(RealtimeEventParser.buildSessionFinishPayload())
-                onLog?("-> session.finish")
-            } catch {
-                encounteredTransportError = true
-            }
-
-            await waitForSessionFinished(timeoutSeconds: waitTimeoutSeconds)
-        }
-
-        isActive = false
-        teardownSocket()
-
-        accumulator.flushPartialAsSegment()
-        let finalTranscript = accumulator.liveText
-        let finishMs = Int(Date().timeIntervalSince(stopStart) * 1000)
-
-        if finalTranscript.isEmpty, let err = lastServerError {
-            throw ASRError.serverError(code: nil, message: err)
-        }
-
-        return ASRResult(
-            transcript: finalTranscript,
-            segmentCount: accumulator.completedSegments.count,
-            reconnectCount: reconnectCount,
-            finishLatencyMs: finishMs,
-            serverConfirmedFinish: serverConfirmedFinish,
-            droppedAudioBytes: unsentAudioBytes,
-            encounteredTransportError: encounteredTransportError
-        )
-    }
-
-    public func cancel() {
-        isActive = false
-        isFinishing = true
-        completeConfiguredWaiters()
-        completeFinishWaiter()
-        teardownSocket()
-    }
-
-    private func openSocket(apiKey: String) async throws {
-        guard let url = URL(string: config.endpoint) else {
-            throw ASRError.invalidEndpoint(config.endpoint)
-        }
-
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
-
-        let task = webSocketFactory(request)
-        self.socketTask = task
-        self.isSocketConfigured = false
-        task.resume()
-        onLog?("ws connecting -> \(url.host ?? config.endpoint)")
-
-        startReceiveLoop(for: task)
-
-        // Return immediately so microphone capture & UI start with zero lag; any initial PCM chunks
-        // buffer in `pendingChunks` and flush automatically once `session.update` succeeds.
-        handshakeFallbackTask?.cancel()
-        handshakeFallbackTask = Task { [weak self, handshakeFallbackDelayMs] in
-            try? await Task.sleep(for: .milliseconds(handshakeFallbackDelayMs))
-            guard !Task.isCancelled else { return }
-            await self?.sendSessionUpdateIfNeeded(for: task)
-        }
-    }
-
-    private func sendSessionUpdateIfNeeded(for task: any RealtimeWebSocketTask) async {
-        guard isActive, !isSocketConfigured, socketTask === task else { return }
-        await sendSessionUpdate(on: task)
-    }
-
-    private func sendSessionUpdate(on task: any RealtimeWebSocketTask) async {
-        guard !isSocketConfigured, socketTask === task else { return }
-        do {
-            let payload = try RealtimeEventParser.buildSessionUpdatePayload(
-                config: config,
-                corpusText: corpusText
-            )
-            try await task.sendText(payload)
-            isSocketConfigured = true
-            onLog?("-> session.update (vad=\(config.vadSilenceMs)ms, corpusChars=\(corpusText.count))")
-            await flushPendingChunks(on: task)
-            completeConfiguredWaiters()
-        } catch {
-            encounteredTransportError = true
-            onLog?("session.update send failed: \(error.localizedDescription)")
-        }
-    }
-
-    private func flushPendingChunks(on task: any RealtimeWebSocketTask) async {
-        let chunks = pendingChunks
-        pendingChunks.removeAll()
-        pendingBytes = 0
-        for chunk in chunks {
-            guard isSocketConfigured, socketTask === task else { break }
-            await sendRawAudio(chunk, on: task)
-        }
-    }
-
-    private func sendRawAudio(_ chunk: Data, on task: any RealtimeWebSocketTask, isPadding: Bool = false) async {
-        do {
-            let payload = try RealtimeEventParser.buildAudioAppendPayload(pcmChunk: chunk)
-            try await task.sendText(payload)
-            if !isPadding && socketTask === task { unsentAudioBytes -= chunk.count }
-        } catch {
-            encounteredTransportError = true
-            onLog?("audio chunk send failed: \(error.localizedDescription)")
-            enqueuePending(chunk)
-            await handleDisconnect(from: task, reason: error.localizedDescription)
-        }
-    }
-
-    private func enqueuePending(_ chunk: Data) {
-        pendingChunks.append(chunk)
-        pendingBytes += chunk.count
-        while pendingBytes > maxPendingBytes && !pendingChunks.isEmpty {
-            pendingBytes -= pendingChunks.removeFirst().count
-        }
-    }
-
-    private func startReceiveLoop(for task: any RealtimeWebSocketTask) {
-        receiveLoopTask?.cancel()
+    private func openSocket(_ request: URLRequest) {
+        connectionGeneration += 1
+        let gen = connectionGeneration
+        self.request = request
+        phase = .connecting
+        updateAcknowledged = false
+        let socket = webSocketFactory(request)
+        socketTask = socket
+        socket.resume()
+        onLog?("ws connecting")
         receiveLoopTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    let text = try await task.receiveText()
-                    guard let self else { return }
-                    await self.handleMessage(text, from: task)
+                    let text = try await socket.receiveText()
+                    guard let self, await self.handleMessage(text, generation: gen) else { return }
                 } catch {
-                    guard let self else { return }
-                    await self.handleDisconnect(from: task, reason: error.localizedDescription)
+                    await self?.handleDisconnect(generation: gen)
                     return
                 }
             }
         }
+        handshakeTask = Task { [weak self, handshakeFallbackDelayMs] in
+            do { try await Task.sleep(for: .milliseconds(handshakeFallbackDelayMs)) } catch { return }
+            await self?.sendSessionUpdate(generation: gen)
+        }
+        armDeadline()
     }
 
-    private func handleMessage(_ jsonString: String, from task: any RealtimeWebSocketTask) async {
-        guard socketTask === task else { return }
-        let event = RealtimeEventParser.parse(jsonString: jsonString)
+    private func sendSessionUpdate(generation gen: Int) {
+        guard gen == connectionGeneration, phase == .connecting, let socket = socketTask else { return }
+        phase = .configuring
+        handshakeTask?.cancel()
+        updateTask = Task { [weak self, config, corpusText] in
+            do {
+                try Task.checkCancellation()
+                let payload = try RealtimeEventParser.buildSessionUpdatePayload(config: config, corpusText: corpusText)
+                try await socket.sendText(payload)
+                await self?.updateSent(generation: gen)
+            } catch {
+                await self?.handleDisconnect(generation: gen)
+            }
+        }
+    }
 
+    private func updateSent(generation gen: Int) {
+        guard gen == connectionGeneration, phase == .configuring else { return }
+        updateTask = nil
+        onLog?("-> session.update")
+        // A very fast server can acknowledge before sendText resumes.
+        if updateAcknowledged {
+            becomeReady(generation: gen)
+        } else {
+            handshakeTask = Task { [weak self, updateConfirmTimeoutMs] in
+                do { try await Task.sleep(for: .milliseconds(updateConfirmTimeoutMs)) } catch { return }
+                await self?.becomeReady(generation: gen)
+            }
+        }
+    }
+
+    private func becomeReady(generation gen: Int) {
+        guard gen == connectionGeneration, phase == .configuring, updateTask == nil,
+              !expireIfNeeded() else { return }
+        handshakeTask?.cancel()
+        handshakeTask = nil
+        phase = .ready
+        onLog?("ws ready")
+        readyDeadline = nil
+        armDeadline()
+        startDrainIfNeeded()
+    }
+
+    private func startDrainIfNeeded() {
+        guard phase == .ready, !isDrainingOutbound, let socket = socketTask,
+              !outboundQueue.isEmpty || finishStart != nil else { return }
+        let gen = connectionGeneration
+        drainTask = Task { [weak self] in
+            await self?.drainOutbound(on: socket, generation: gen)
+        }
+    }
+
+    private func drainOutbound(on socket: any RealtimeWebSocketTask, generation gen: Int) async {
+        guard gen == connectionGeneration, phase == .ready, !expireIfNeeded() else { return }
+        do {
+            while let chunk = outboundQueue.first {
+                let head = queueHead
+                try await socket.sendText(RealtimeEventParser.buildAudioAppendPayload(pcmChunk: chunk))
+                guard gen == connectionGeneration, phase == .ready else { return }
+                if head == queueHead {
+                    removeHead()
+                } else {
+                    // Overflow evicted this in-flight head, but the send did succeed.
+                    droppedAudioBytes -= chunk.count
+                }
+                if expireIfNeeded() { return }
+            }
+            guard finishStart != nil else {
+                drainTask = nil
+                return
+            }
+
+            phase = .finishing
+            let silence = Data(repeating: 0, count: AudioFormat.bytesPerSecond * 320 / 1000)
+            try await socket.sendText(RealtimeEventParser.buildAudioAppendPayload(pcmChunk: silence))
+            guard gen == connectionGeneration, phase == .finishing, !expireIfNeeded() else { return }
+            try await socket.sendText(RealtimeEventParser.buildSessionFinishPayload())
+            guard gen == connectionGeneration, phase == .finishing else { return }
+            drainTask = nil
+            onLog?("-> session.finish")
+        } catch {
+            handleDisconnect(generation: gen)
+        }
+    }
+
+    private func handleMessage(_ text: String, generation gen: Int) -> Bool {
+        guard gen == connectionGeneration, !expireIfNeeded() else { return false }
+        let event = RealtimeEventParser.parse(jsonString: text)
         switch event {
-        case .sessionCreated(let id):
-            onLog?("<- session.created (\(id ?? "-"))")
-            await sendSessionUpdate(on: task)
+        case .sessionCreated:
+            onLog?("<- session.created")
+            sendSessionUpdate(generation: gen)
         case .sessionUpdated:
+            if phase == .configuring {
+                updateAcknowledged = true
+                becomeReady(generation: gen)
+            }
             onLog?("<- session.updated")
-        case .partialText, .deltaText:
+        case .partialText, .deltaText, .completed:
             accumulator.apply(event)
-            onUpdate?(accumulator.liveText)
-        case .completed(let transcript):
-            accumulator.apply(event)
-            onLog?("<- completed (\(transcript.count) chars)")
             onUpdate?(accumulator.liveText)
         case .sessionFinished:
-            if isFinishing { serverConfirmedFinish = true }
+            hasReceivedSessionFinished = true
             onLog?("<- session.finished")
-            completeFinishWaiter()
+            finishConnection()
         case .serverError(let code, let message):
             encounteredTransportError = true
-            lastServerError = code.map { "[\($0)] \(message)" } ?? message
-            onLog?("<- error: \(lastServerError ?? message)")
-            if isFinishing {
-                completeFinishWaiter()
-            }
-        case .ignored(let type):
-            onLog?("<- \(type)")
+            let key = config.resolvedAPIKey()
+            lastServerError = .serverError(
+                code: code.map { ErrorSanitizer.redact($0, apiKey: key) },
+                message: ErrorSanitizer.redact(message, apiKey: key)
+            )
+            onLog?("<- ASR server error")
+            finishConnection()
+        case .ignored:
+            break
         }
+        return gen == connectionGeneration
     }
 
-    private func handleDisconnect(from task: any RealtimeWebSocketTask, reason: String) async {
-        guard socketTask === task else { return }
-        if !serverConfirmedFinish { encounteredTransportError = true }
-        if isFinishing || !isActive {
-            completeConfiguredWaiters()
-            completeFinishWaiter()
+    private func handleDisconnect(generation gen: Int) {
+        guard gen == connectionGeneration else { return }
+        connectionGeneration += 1
+        encounteredTransportError = true
+        guard phase != .finishing, let request else {
+            finishConnection()
             return
         }
-
-        // Preserve any in-flight partial transcript before reconnecting
         accumulator.flushPartialAsSegment()
-        isSocketConfigured = false
-        socketTask?.cancel(closeCode: .goingAway)
-        socketTask = nil
-
+        teardownSocket()
+        phase = .connecting
         reconnectCount += 1
         let delayMs = min(3000, reconnectBaseDelayMs * UInt64(reconnectCount))
-        onLog?("ws dropped (\(reason)), reconnecting #\(reconnectCount) in \(delayMs)ms...")
-
-        try? await Task.sleep(for: .milliseconds(delayMs))
-        guard isActive, !isFinishing else { return }
-
-        let key = config.resolvedAPIKey()
-        guard !key.isEmpty else { return }
-        try? await openSocket(apiKey: key)
+        onLog?("ws dropped, reconnecting #\(reconnectCount) in \(delayMs)ms")
+        let token = connectionGeneration
+        reconnectTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
+            await self?.reconnect(request, generation: token)
+        }
+        armDeadline()
     }
 
-    private func waitForSocketConfigured(timeoutSeconds: Double) async {
-        guard !isSocketConfigured else { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            self.configuredWaiters.append(continuation)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.completeConfiguredWaiters()
+    private func reconnect(_ request: URLRequest, generation gen: Int) {
+        guard gen == connectionGeneration, phase == .connecting, !expireIfNeeded() else { return }
+        reconnectTask = nil
+        openSocket(request)
+    }
+
+    // Install the terminal waiter before scheduling any work. No socket send is awaited by
+    // this caller, so even a blocked send cannot extend the absolute finish deadline.
+    public func finish(waitTimeoutSeconds: Double = 6.0) async throws -> ASRResult {
+        if let terminalResult {
+            try Task.checkCancellation()
+            return try terminalResult.get()
+        }
+        if phase == .cancelled { throw CancellationError() }
+        let id = UUID()
+        let result: ASRResult = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiter in
+                finishWaiters[id] = waiter
+                onLog?("ASR finish requested")
+                if Task.isCancelled {
+                    cancelWaiter(id)
+                    return
+                }
+                guard finishStart == nil else { return }
+                let now = ContinuousClock.now
+                finishStart = now
+                finishDeadline = now.advanced(by: .seconds(waitTimeoutSeconds.isFinite ? max(0, waitTimeoutSeconds) : 0))
+                if phase == .idle || phase == .finished || hasReceivedSessionFinished {
+                    finishConnection()
+                } else {
+                    armDeadline()
+                    startDrainIfNeeded()
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let waiter = finishWaiters.removeValue(forKey: id) else { return }
+        waiter.resume(throwing: CancellationError())
+        if finishWaiters.isEmpty { cancel() }
+    }
+
+    private func armDeadline() {
+        timeoutTask?.cancel()
+        guard let finishDeadline else { return }
+        if phase == .connecting || phase == .configuring {
+            if readyDeadline == nil {
+                readyDeadline = min(finishDeadline, ContinuousClock.now.advanced(by: .seconds(2)))
             }
         }
-    }
-
-    private func completeConfiguredWaiters() {
-        let waiters = configuredWaiters
-        configuredWaiters.removeAll()
-        for cont in waiters {
-            cont.resume()
+        if expireIfNeeded() { return }
+        let deadline = readyDeadline ?? finishDeadline
+        let gen = connectionGeneration
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            await self?.deadlineReached(generation: gen)
         }
     }
 
-    private func waitForSessionFinished(timeoutSeconds: Double) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            self.finishContinuation = continuation
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.completeFinishWaiter()
-            }
-        }
+    private func deadlineReached(generation gen: Int) {
+        guard !Task.isCancelled, gen == connectionGeneration else { return }
+        _ = expireIfNeeded()
     }
 
-    private func completeFinishWaiter() {
-        if let cont = finishContinuation {
-            finishContinuation = nil
-            cont.resume()
+    // Recheck synchronously too: a queued timer may lose the actor to a late socket callback.
+    private func expireIfNeeded() -> Bool {
+        guard let deadline = readyDeadline ?? finishDeadline, !finishWaiters.isEmpty,
+              ContinuousClock.now >= deadline else { return false }
+        encounteredTransportError = true
+        finishConnection()
+        return true
+    }
+
+    private func finishConnection() {
+        phase = .finished
+        teardownSocket()
+        request = nil
+        accumulator.flushPartialAsSegment()
+        // A server terminal event may arrive before the caller asks for finish.
+        guard let start = finishStart else { return }
+        let elapsed = start.duration(to: .now).components
+        let result: Result<ASRResult, Error>
+        if accumulator.liveText.isEmpty, let lastServerError {
+            result = .failure(lastServerError)
+        } else {
+            result = .success(ASRResult(
+                transcript: accumulator.liveText,
+                segmentCount: accumulator.completedSegments.count,
+                reconnectCount: reconnectCount,
+                finishLatencyMs: Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000),
+                serverConfirmedFinish: hasReceivedSessionFinished,
+                droppedAudioBytes: droppedAudioBytes + outboundBytes,
+                encounteredTransportError: encounteredTransportError
+            ))
         }
+        terminalResult = result
+        resolveWaiters(result)
+    }
+
+    public func cancel() {
+        connectionGeneration += 1
+        phase = .cancelled
+        teardownSocket()
+        request = nil
+        resolveWaiters(.failure(CancellationError()))
+    }
+
+    private func resolveWaiters(_ result: Result<ASRResult, Error>) {
+        outboundQueue.removeAll()
+        outboundBytes = 0
+        let waiters = finishWaiters
+        finishWaiters.removeAll()
+        for waiter in waiters.values { waiter.resume(with: result) }
     }
 
     private func teardownSocket() {
-        handshakeFallbackTask?.cancel()
-        handshakeFallbackTask = nil
-        receiveLoopTask?.cancel()
+        connectionGeneration += 1
+        for task in [handshakeTask, updateTask, receiveLoopTask, reconnectTask, drainTask, timeoutTask] {
+            task?.cancel()
+        }
+        handshakeTask = nil
+        updateTask = nil
         receiveLoopTask = nil
-        socketTask?.cancel(closeCode: .normalClosure)
+        reconnectTask = nil
+        drainTask = nil
+        timeoutTask = nil
+        socketTask?.cancel(closeCode: phase == .finished ? .normalClosure : .goingAway)
         socketTask = nil
-        isSocketConfigured = false
-        pendingChunks.removeAll()
-        pendingBytes = 0
-        completeConfiguredWaiters()
     }
 }
