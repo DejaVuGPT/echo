@@ -231,7 +231,21 @@ extension TestRunner {
                 let result = try await pipe.finishAndPolish()
                 try expect(result?.entry.status == .completed && result?.usedRawFallback == false,
                            "polish failed on stop context")
-                try expect(try f.diskEntry().activeApp == expectedLabel, "saved the wrong app context")
+                let saved = try f.diskEntry()
+                let disabled: Bool? = start == nil || start != target ? true : nil
+                try expect(saved.activeApp == expectedLabel && saved.disableRecentHistory == disabled,
+                           "saved the wrong app context or history policy")
+                // A new store has no in-memory PID information. Same-name history must still exist.
+                let reopened = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
+                try expect(reopened.recent().count == 2, "missing history for retry")
+                let retry = try await RecordingPipeline.retryPolish(
+                    entry: saved, config: f.config, historyStore: reopened,
+                    polisherFactory: { _, _ in { raw, app, recent, _ in
+                        try expect(app == expectedLabel && recent == expectedHistory, "retry leaked old app history")
+                        return PolishResult(text: raw + "重试", latencyMs: 2)
+                    } })
+                try expect(retry.polishedText == "离线重试" && retry.disableRecentHistory == disabled,
+                           "retry lost the saved history policy")
             }
         }
 
@@ -711,6 +725,86 @@ extension TestRunner {
             let recovered = try await pipe.retryPolish(entry: failed)
             try expect(recovered.polishedText == "真正整理稿" && recovered.status == .completed,
                        "manual retry of failed short text did not invoke LLM")
+        }
+
+        await runTest("failedRetryProtectsPassThroughWAVAfterHistoryEviction") {
+            var f = try RecordingFixture(root, keep: 1)
+            f.config.historyLimit = 1
+            f.config.keepAudioRecordings = 1
+            f.store.updateRetention(limit: f.config.historyLimit, keepRecordings: f.config.keepAudioRecordings)
+            f.config.llm.minCharsToPolish = 100
+            f.config.llm.apiKey = "fixture"
+            let pipe = RecordingPipeline(config: f.config, historyStore: f.store,
+                asrFactory: { _, _, _, _ in TestASR() }, polisherFactory: { config, vocab in
+                    let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab,
+                                                           transport: FixedHTTP(status: 400, body: "invalid"))
+                    return { raw, _, _, _ in try await polisher.polish(rawTranscript: raw) }
+                })
+            try await f.record(pipe)
+            _ = try await pipe.finishAndPolish()
+            let skipped = try f.diskEntry()
+            let top = f.recordings.appendingPathComponent(skipped.id + ".wav")
+            try expect(skipped.status == .completed && skipped.polishedText == nil && skipped.audioPath == top.path,
+                       "short utterance did not enter the clean quota")
+            try f.verifyAudio(skipped)
+            let error = try await expectedFailure { try await pipe.retryPolish(entry: skipped) }
+            let failed = try f.diskEntry()
+            try expect(error.localizedDescription.contains("HTTP 400") && failed.status == .polishFailed &&
+                       failed.id == skipped.id && !FileManager.default.fileExists(atPath: top.path),
+                       "failed retry left a clean WAV or did not persist its failure")
+            try f.verifyAudio(failed)
+
+            let next = f.pipeline()
+            try await f.record(next)
+            _ = try await next.finishAndPolish()
+            let reopened = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
+            let latest = try f.diskEntry()
+            try expect(reopened.recent().count == 1 && latest.id != failed.id && latest.status == .completed,
+                       "new recording did not evict old history")
+            try f.verifyAudio(latest)
+            try f.verifyAudio(failed)
+            try expect(try f.wavs().count == 2, "quota removed the protected recording")
+        }
+
+        await runTest("failedRetryAudioMoveRollsBackAndRecoversAcrossWriters") {
+            let f = try RecordingFixture(root, keep: 1)
+            let pipe = f.pipeline()
+            try await f.record(pipe)
+            _ = try await pipe.finishAndPolish(skipPolish: true)
+            let clean = try f.diskEntry()
+            let top = f.recordings.appendingPathComponent(clean.id + ".wav")
+            let pending = f.pending.appendingPathComponent(clean.id + ".wav")
+            let marker = f.pending.appendingPathComponent(".promoting")
+            let fm = FileManager.default
+            var failed = clean
+            failed.status = .polishFailed
+            failed.durationSeconds = .nan
+            do {
+                try f.store.commit(failed, replacing: clean)
+                throw TestFailure(description: "invalid history was saved")
+            } catch is EncodingError {}
+            try expect(try f.diskEntry() == clean && !fm.fileExists(atPath: pending.path) &&
+                       !fm.fileExists(atPath: marker.path), "failed history commit did not roll back")
+            try f.verifyAudio(clean)
+
+            // A second writer must reverse an interrupted demotion before publishing anything.
+            try Data(clean.id.utf8).write(to: marker)
+            try fm.moveItem(at: top, to: pending)
+            let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings, keepRecordings: 1)
+            try other.upsert(HistoryEntry(rawText: "另一条"))
+            try f.verifyAudio(clean)
+            try expect(!fm.fileExists(atPath: marker.path), "move journal left active")
+
+            try Data([9, 8]).write(to: pending)
+            failed.durationSeconds = clean.durationSeconds
+            do {
+                try f.store.commit(failed, replacing: clean)
+                throw TestFailure(description: "overwrote recovery recording")
+            } catch let error as POSIXError {
+                try expect(error.code == .EEXIST, "wrong return collision diagnostic")
+            }
+            try f.verifyAudio(clean)
+            try expect(try Data(contentsOf: pending) == Data([9, 8]), "overwrote pending WAV")
         }
 
         await runTest("retryFromRawSnapshotRacingPassThroughKeepsPromotedPath") {

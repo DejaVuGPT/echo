@@ -22,6 +22,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     /// Persists independently of polish success, including after retries.
     public var asrWarning: String?
     public var audioWarning: String?
+    /// A display name cannot re-establish PID identity on a later retry.
+    public var disableRecentHistory: Bool?
 
     // A clean pass-through can enter the WAV quota without having a polished draft.
     var isCleanCompletion: Bool {
@@ -63,7 +65,7 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         rawText == other.rawText && polishedText == other.polishedText && status == other.status &&
         activeApp == other.activeApp && audioPath == other.audioPath && asrWarning == other.asrWarning &&
         audioWarning == other.audioWarning && errorMessage == other.errorMessage &&
-        polishLatencyMs == other.polishLatencyMs &&
+        disableRecentHistory == other.disableRecentHistory && polishLatencyMs == other.polishLatencyMs &&
         asrLatencyMs == other.asrLatencyMs && durationSeconds == other.durationSeconds
     }
 
@@ -177,7 +179,7 @@ public final class HistoryStore: @unchecked Sendable {
         if original != nil { try Task.checkCancellation() }
         let (snapshot, limit, keepRecordings) = snapshotLock.withLock { (entries, self.limit, self.keepRecordings) }
         var disk = try loadFromDisk()
-        try recoverPromotionLocked(disk)
+        try recoverAudioMoveLocked(disk)
         var entry = proposed
         let index = disk.firstIndex { $0.id == entry.id }
         if let index {
@@ -194,6 +196,7 @@ public final class HistoryStore: @unchecked Sendable {
             // A successful retry may race a pass-through that already moved the WAV.
             // Text updates must not undo that move or clear persisted recording warnings.
             if stale && writesSuccess { entry.audioPath = current.audioPath }
+            if current.disableRecentHistory == true { entry.disableRecentHistory = true }
             entry.audioWarning = current.audioWarning ?? entry.audioWarning
             entry.asrWarning = current.asrWarning ?? entry.asrWarning
             disk.remove(at: index)
@@ -203,42 +206,57 @@ public final class HistoryStore: @unchecked Sendable {
             throw CocoaError(.fileNoSuchFile)
         }
 
-        let pending = try promoteIfCleanLocked(&entry)
+        let previousAudio = try moveAudioLocked(&entry)
         disk.insert(entry, at: min(index ?? 0, limit - 1))
         let next = Array(disk.prefix(limit))
         do {
             try saveToDiskLocked(next, isConditionalUpdate: original != nil)
             publish(next)
         } catch {
-            if let pending, let path = entry.audioPath {
+            if let previousAudio, let path = entry.audioPath {
                 // Leave the marker in place if rollback fails; the next writer must recover before pruning.
-                if renamex_np(path, pending.path, UInt32(RENAME_EXCL)) == 0 {
-                    try? fm.removeItem(at: promotionMarker)
+                if renamex_np(path, previousAudio.path, UInt32(RENAME_EXCL)) == 0 {
+                    try? fm.removeItem(at: moveMarker)
                 }
             }
             throw error
         }
-        if pending != nil { try? fm.removeItem(at: promotionMarker) }
+        if previousAudio != nil { try? fm.removeItem(at: moveMarker) }
         pruneOldRecordingsLocked(entries: next, keepRecordings: keepRecordings)
         return entry
     }
 
     private var pendingDir: URL { recordingsDir.appendingPathComponent("pending", isDirectory: true) }
-    private var promotionMarker: URL { pendingDir.appendingPathComponent(".promoting") }
+    // Keep the original marker format: the WAV basename without its .wav suffix.
+    private var moveMarker: URL { pendingDir.appendingPathComponent(".promoting") }
 
-    private func promoteIfCleanLocked(_ entry: inout HistoryEntry) throws -> URL? {
-        guard entry.isCleanCompletion, let path = entry.audioPath,
-              !entry.id.isEmpty, !entry.id.contains("/"), !entry.id.contains("\0") else { return nil }
-        let name = entry.id + ".wav"
-        let source = pendingDir.appendingPathComponent(name)
-        guard URL(fileURLWithPath: path).standardizedFileURL == source.standardizedFileURL else {
-            return nil // Legacy recordings already live at the top level.
+    private func moveAudioLocked(_ entry: inout HistoryEntry) throws -> URL? {
+        guard let path = entry.audioPath, !path.contains("\0") else { return nil }
+        let source = URL(fileURLWithPath: path).standardizedFileURL
+        let name = source.lastPathComponent
+        guard source.pathExtension == "wav", name.count > 4 else { return nil }
+        let target: URL
+        if entry.isCleanCompletion {
+            guard name == entry.id + ".wav",
+                  source == pendingDir.appendingPathComponent(name).standardizedFileURL else { return nil }
+            target = recordingsDir.appendingPathComponent(name)
+        } else {
+            // A pass-through can fail a later manual retry after its WAV entered the quota.
+            guard source == recordingsDir.appendingPathComponent(name).standardizedFileURL else { return nil }
+            var info = stat()
+            if lstat(source.path, &info) != 0 {
+                if errno == ENOENT { return nil } // Already expired under the clean quota.
+                throw posixError()
+            }
+            guard (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+            try FileManager.default.createDirectory(at: pendingDir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            target = pendingDir.appendingPathComponent(name)
         }
-        let target = recordingsDir.appendingPathComponent(name)
-        try Data(entry.id.utf8).write(to: promotionMarker, options: .atomic)
+        try Data(name.dropLast(4).utf8).write(to: moveMarker, options: .atomic)
         guard renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
             let error = posixError()
-            try? FileManager.default.removeItem(at: promotionMarker)
+            try? FileManager.default.removeItem(at: moveMarker)
             throw error
         }
         entry.audioPath = target.path
@@ -246,20 +264,24 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     // A crash between the two atomic renames must not turn the only WAV into a prune candidate.
-    private func recoverPromotionLocked(_ disk: [HistoryEntry]) throws {
-        let id: String
-        do { id = try String(contentsOf: promotionMarker, encoding: .utf8) }
+    private func recoverAudioMoveLocked(_ disk: [HistoryEntry]) throws {
+        let stem: String
+        do { stem = try String(contentsOf: moveMarker, encoding: .utf8) }
         catch CocoaError.fileReadNoSuchFile { return }
-        guard !id.isEmpty, !id.contains("/"), !id.contains("\0") else { throw CocoaError(.fileReadCorruptFile) }
-        let source = pendingDir.appendingPathComponent(id + ".wav")
-        let target = recordingsDir.appendingPathComponent(id + ".wav")
-        let committed = disk.contains {
-            $0.id == id && $0.isCleanCompletion && $0.audioPath == target.path
+        guard !stem.isEmpty, !stem.contains("/"), !stem.contains("\0") else { throw CocoaError(.fileReadCorruptFile) }
+        let pending = pendingDir.appendingPathComponent(stem + ".wav")
+        let top = recordingsDir.appendingPathComponent(stem + ".wav")
+        let expectsTop = disk.contains {
+            guard $0.isCleanCompletion, let path = $0.audioPath else { return false }
+            return URL(fileURLWithPath: path).standardizedFileURL == top.standardizedFileURL
         }
-        if !committed && !FileManager.default.fileExists(atPath: source.path) {
-            guard renamex_np(target.path, source.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+        let (source, target) = expectsTop ? (pending, top) : (top, pending)
+        let fm = FileManager.default
+        // A clean WAV may already have expired if only marker removal failed.
+        if !fm.fileExists(atPath: target.path) && (!expectsTop || fm.fileExists(atPath: source.path)) {
+            guard renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
         }
-        try FileManager.default.removeItem(at: promotionMarker)
+        try fm.removeItem(at: moveMarker)
     }
 
     private func posixError() -> POSIXError {
@@ -289,7 +311,7 @@ public final class HistoryStore: @unchecked Sendable {
             data.append(0x0A)
         }
         // Apply permissions before publishing. A failure must not leave a new snapshot pointing
-        // at a WAV that the caller will move back to pending.
+        // at a WAV that the caller will move back to its previous directory.
         let temp = fileURL.appendingPathExtension(UUID().uuidString)
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw posixError() }

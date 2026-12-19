@@ -17,6 +17,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 FFMPEG_BIN = "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+ASR_KEY_ENVS = {
+    "dashscope.aliyuncs.com": "DASHSCOPE_API_KEY",
+    "dashscope-intl.aliyuncs.com": "DASHSCOPE_API_KEY",
+}
 LLM_KEY_ENVS = {
     "ollama.com": "OLLAMA_API_KEY",
     "api.deepseek.com": "DEEPSEEK_API_KEY",
@@ -32,39 +36,40 @@ def build_cli() -> Path:
     return Path(bin_dir.strip()) / "echo-cli"
 
 
-class LLMKeyEnvError(ValueError):
+class KeyEnvError(ValueError):
     pass
 
 
-def snapshot(config_path: Path | None, llm_api_key_env: str | None = None) -> tuple[bytes, bytes]:
+def snapshot(config_path: Path | None, llm_api_key_env: str | None = None,
+             asr_api_key_env: str | None = None) -> tuple[bytes, bytes]:
     """Opt-in parameter snapshot. Never copy apiKey, custom credential sources or absolute vocab paths."""
-    if llm_api_key_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", llm_api_key_env):
-        raise LLMKeyEnvError("--llm-api-key-env requires an environment variable name")
+    for section, name in (("asr", asr_api_key_env), ("llm", llm_api_key_env)):
+        if name is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise KeyEnvError(f"--{section}-api-key-env requires an environment variable name")
     if config_path is None:
         return b"{}", b""
     src = json.loads(config_path.read_text(encoding="utf-8"))
     config = {"fallbackToRawOnPolishError": src.get("fallbackToRawOnPolishError", True)}
-    for section, fields, url_field in (
+    for section, fields, url_field, default_url, override, providers in (
         ("asr", ("provider", "endpoint", "model", "vadThreshold", "vadSilenceMs"),
-         "endpoint"),
+         "endpoint", "wss://dashscope.aliyuncs.com", asr_api_key_env, ASR_KEY_ENVS),
         ("llm", ("enabled", "baseUrl", "model", "disableThinking", "reasoningEffort", "temperature",
                  "timeoutSeconds", "minCharsToPolish", "chunkPolishThresholdChars", "chunkTargetChars",
-                 "maxConcurrentChunks"), "baseUrl"),
+                 "maxConcurrentChunks"), "baseUrl", "https://ollama.com/v1", llm_api_key_env, LLM_KEY_ENVS),
     ):
         if section not in src:
             continue
         params = {k: src[section][k] for k in fields if k in src[section]}
-        # An absent baseUrl uses LLMConfig's default; an explicit unknown URL must not inherit its key.
-        url = urlsplit(params.get(url_field, "https://ollama.com/v1" if section == "llm" else ""))
+        # Only missing/null URLs use Swift's default; an explicit empty URL is not a default.
+        endpoint = params.get(url_field)
+        url = urlsplit(default_url if endpoint is None else endpoint)
         if url.username is not None or url.fragment or any(k != "model" for k, _ in parse_qsl(url.query, keep_blank_values=True)):
             raise ValueError(f"{section}: use a credential-free endpoint (only the model query is supported)")
-        if section == "llm":
-            host = url.netloc.lower().removesuffix(":443") if url.scheme == "https" else ""
-            env_name = llm_api_key_env or LLM_KEY_ENVS.get(host)
-            if not env_name:
-                raise LLMKeyEnvError("Custom llm.baseUrl requires --llm-api-key-env ENV_NAME")
-        else:
-            env_name = "DASHSCOPE_API_KEY"
+        scheme = "wss" if section == "asr" else "https"
+        host = url.netloc.lower().removesuffix(":443") if url.scheme == scheme else ""
+        env_name = override or providers.get(host)
+        if not env_name:
+            raise KeyEnvError(f"Custom {section}.{url_field} requires --{section}-api-key-env ENV_NAME")
         config[section] = dict(params, apiKey="", apiKeyEnv=env_name)
     vocab_path = src.get("vocabPath")
     if not vocab_path or vocab_path == "~/.config/echo/vocab.txt":
@@ -170,6 +175,8 @@ def main() -> int:
     parser.add_argument("samples_dir", help="Directory containing audio samples (and optional samples.json)")
     parser.add_argument("--manifest", help="Optional samples.json path")
     parser.add_argument("--config", help="Opt in to model/endpoint settings and vocab snapshot from config.json; keys come from environment only")
+    parser.add_argument("--asr-api-key-env", metavar="ENV_NAME",
+                        help="ASR key environment variable for --config (required for custom endpoints)")
     parser.add_argument("--llm-api-key-env", metavar="ENV_NAME",
                         help="LLM key environment variable for --config (required for custom endpoints)")
     parser.add_argument("--output", default="/tmp/echo-benchmark-report.md", help="Private Markdown report (default: %(default)s)")
@@ -196,8 +203,9 @@ def main() -> int:
         parser.error("No audio samples found")
 
     try:
-        config, vocab = snapshot(Path(args.config).expanduser() if args.config else None, args.llm_api_key_env)
-    except LLMKeyEnvError as exc:
+        config, vocab = snapshot(Path(args.config).expanduser() if args.config else None,
+                                 llm_api_key_env=args.llm_api_key_env, asr_api_key_env=args.asr_api_key_env)
+    except KeyEnvError as exc:
         parser.error(str(exc))
     cli = build_cli()
     counts = Counter()

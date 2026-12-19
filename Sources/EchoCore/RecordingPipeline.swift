@@ -296,6 +296,7 @@ public actor RecordingPipeline {
             id: currentEntryID, createdAt: startedAt ?? Date(), durationSeconds: writer.durationSeconds,
             activeApp: currentActiveApp, rawText: "", audioPath: audioPath
         )
+        if switchedApp { entry.disableRecentHistory = true }
         entry.audioWarning = closeFailure?.localizedDescription
         let result: ASRResult
         do {
@@ -366,7 +367,7 @@ public actor RecordingPipeline {
             polished = PolishResult(text: raw, latencyMs: 0, skipped: true)
         } else {
             // Matching display names alone cannot establish identity after a PID change.
-            let recentHistory = switchedApp ? nil : RecentHistoryContext.build(
+            let recentHistory = entry.disableRecentHistory == true ? nil : RecentHistoryContext.build(
                 rawTranscript: raw, activeApp: entry.activeApp,
                 entries: historyStore.recent(limit: 20), excludeEntryID: currentEntryID
             )
@@ -431,7 +432,7 @@ public actor RecordingPipeline {
             throw PipelineFailure.polishSkipped
         }
         let vocab = Vocab.load(from: config.resolvedVocabURL)
-        let recentHistory = RecentHistoryContext.build(
+        let recentHistory = entry.disableRecentHistory == true ? nil : RecentHistoryContext.build(
             rawTranscript: entry.rawText,
             activeApp: entry.activeApp,
             entries: historyStore.recent(limit: 20),

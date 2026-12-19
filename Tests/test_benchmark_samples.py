@@ -80,6 +80,54 @@ class BenchmarkTests(unittest.TestCase):
                     self.assertEqual(params["asr"], {"apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY"})
                     self.assertEqual(params["llm"], {"baseUrl": url, "apiKey": "", "apiKeyEnv": expected})
 
+    def test_asr_snapshot_only_trusts_standard_wss_endpoints(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.json"
+            for endpoint in [{}, {"endpoint": None},
+                             {"endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=test"},
+                             {"endpoint": "WSS://DashScope-Intl.AliyunCS.com:443/realtime"}]:
+                with self.subTest(endpoint=endpoint):
+                    config.write_text(json.dumps({"asr": dict(endpoint, apiKey="unused", apiKeyEnv="OTHER")}))
+                    self.assertEqual(json.loads(bench.snapshot(config)[0])["asr"],
+                                     dict(endpoint, apiKey="", apiKeyEnv="DASHSCOPE_API_KEY"))
+            for url in ["", "ws://dashscope.aliyuncs.com", "https://dashscope-intl.aliyuncs.com",
+                        "wss://dashscope.aliyuncs.com:8443/v1", "wss://dashscope.aliyuncs.com.invalid/v1",
+                        "wss://other.invalid/dashscope-intl.aliyuncs.com"]:
+                with self.subTest(url=url):
+                    config.write_text(json.dumps({"asr": {"endpoint": url, "apiKeyEnv": "OTHER"}}))
+                    with self.assertRaisesRegex(ValueError, "--asr-api-key-env"):
+                        bench.snapshot(config, llm_api_key_env="CUSTOM_LLM")
+            for invalid in ["", "1BAD", "not-a-name", "BAD=VALUE"]:
+                with self.assertRaisesRegex(ValueError, "--asr-api-key-env"):
+                    bench.snapshot(config, asr_api_key_env=invalid)
+
+    def test_custom_asr_cli_requires_own_environment_before_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "a.pcm").write_bytes(bytes(16))
+            config = base / "config.json"
+            url = "wss://custom.invalid/realtime"
+            config.write_text(json.dumps({"asr": {"endpoint": url, "apiKey": "unused", "apiKeyEnv": "OTHER"},
+                                          "llm": {"baseUrl": "https://custom.invalid/v1"}}))
+            argv = [str(SCRIPT), str(base), "--config", str(config), "--output", str(base / "report.md"),
+                    "--llm-api-key-env", "CUSTOM_LLM"]
+            errors = io.StringIO()
+            with patch.object(sys, "argv", argv), patch.object(bench, "build_cli") as build, \
+                 patch.object(bench, "replay", return_value=("成功", {})) as replay, \
+                 redirect_stderr(errors), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    bench.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("--asr-api-key-env", errors.getvalue())
+                self.assertNotIn("custom.invalid", errors.getvalue())
+                build.assert_not_called()
+                replay.assert_not_called()
+                argv.extend(["--asr-api-key-env", "CUSTOM_ASR"])
+                self.assertEqual(bench.main(), 0)
+                params = json.loads(replay.call_args.args[3])
+                self.assertEqual(params["asr"], {"endpoint": url, "apiKey": "", "apiKeyEnv": "CUSTOM_ASR"})
+                self.assertEqual(params["llm"]["apiKeyEnv"], "CUSTOM_LLM")
+
     def test_custom_endpoints_require_explicit_environment_name(self):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config.json"

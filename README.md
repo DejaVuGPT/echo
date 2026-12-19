@@ -65,7 +65,7 @@ cd echo
 3. 将新包复制到目标目录下的临时目录并验证签名，确认目标应用已退出后再原子替换，默认安装到 `/Applications/Echo.app`
 4. 自动启动 Echo；加 `--no-launch` 可只安装不启动
 
-更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。复制、签名验证或原子替换失败时，旧包保留在原处。
+更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。替换前会再次检查目标，拒绝符号链接和缺少 Echo 可执行文件的旧包。复制、签名验证或原子替换失败时，旧包保留在原处。
 
 可用 `--dest <目录>` 指定安装位置，例如 `./scripts/install.sh --dest "$HOME/Applications" --no-launch`。用 `-h` 或 `--help` 查看参数。
 
@@ -247,7 +247,7 @@ Swfit -> Swift
 
 音频会发送给你配置的 ASR 服务。开启润色时，Echo 会将转写原文和词表提示发送给配置的 LLM，还可能随请求发送前台应用名和当前前台窗口标题。对于不超过 120 字的短句，还可能附带同一应用近 3 分钟内已完成润色且无告警的上文（最多 2 条、合计 200 字）。取消整理、处理失败或跳过润色的记录不会作为上文发送。
 
-如果开始和停录时的前台应用 PID 不同，或任一 PID 无法确认，Echo 会舍弃原窗口标题，不附带最近历史，最多使用停录时可确认的应用名。停录后再切换应用，或无法确认粘贴目标时，只复制不自动粘贴。
+如果开始和停录时的前台应用 PID 不同，或任一 PID 无法确认，Echo 会舍弃原窗口标题，不附带最近历史，最多使用停录时可确认的应用名。这条记录以后重新润色时也不附带最近历史，即使两个应用同名。停录后再切换应用，或无法确认粘贴目标时，只复制不自动粘贴。
 
 默认目录为 `~/.config/echo/`（可通过环境变量 `ECHO_CONFIG_DIR` 切换隔离目录）：
 
@@ -257,13 +257,15 @@ Swfit -> Swift
 - `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别或润色失败、原文待整理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
 
+短句等自动跳过润色的录音在无告警时会进入顶层配额。之后手动重新润色失败时，仍在顶层的 WAV 会移回 `pending/`，即使对应历史被挤出也不会被配额清理。
+
 出现 `[录音文件异常]` 时，即使重新润色成功，录音也会继续留在 `pending/`。若识别异常且无转写文本，可在菜单栏「最近记录」中的 `[识别失败]` 条目里点击「在访达中显示录音文件」找回原音频；若历史写入失败或意外退出尚未落盘，可直接到 `recordings/pending/` 目录查找 WAV。
 
 ## 命令行工具（`echo-cli`）与开发验证
 
 ### 离线只读检查
 
-`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 只输出端点协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏：
+`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 只输出端点协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。润色请求附带应用名、窗口标题、最近历史或前段上文时，HTTP 错误只显示状态码和本地安全提示。
 
 ```bash
 swift run echo-cli doctor
@@ -289,7 +291,12 @@ swift run echo-cli history --all    # 查看全部本地历史
 
 `replay` 默认使用独立临时历史与录音目录（等同于 `--no-history`），结束后自动清理。识别失败时只报告原因，不提示已留底。只有显式传入 `--save-history` 才写入目标配置目录；识别失败且已保存录音时，会提示查看该目录下的 `recordings/pending/`。
 
-使用 `scripts/benchmark-samples.py <样本目录> --config <配置文件>` 联网评测时，脚本不复制配置中的 `apiKey` 或 `apiKeyEnv`。标准 HTTPS 端点 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com` 分别使用 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。自定义润色端点必须另传 `--llm-api-key-env <环境变量名>`，不要传密钥本身。
+使用 `scripts/benchmark-samples.py <样本目录> --config <配置文件>` 联网评测时，脚本不复制配置中的 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
+
+- ASR：仅 `wss://dashscope.aliyuncs.com` 和 `wss://dashscope-intl.aliyuncs.com` 使用 `DASHSCOPE_API_KEY`。省略 `asr.endpoint` 时沿用默认百炼端点。自定义端点须传 `--asr-api-key-env ENV_NAME`。
+- LLM：标准 HTTPS 主机 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com` 分别使用 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。自定义端点须传 `--llm-api-key-env ENV_NAME`。
+
+标准端点只接受默认端口或显式 `:443`。两个参数都只传环境变量名，不传密钥本身。缺少必需参数或变量名无效时，脚本会在构建和回放前退出。
 
 ### 离线测试、覆盖率门禁与打包
 

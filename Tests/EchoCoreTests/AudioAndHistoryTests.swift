@@ -335,8 +335,11 @@ extension TestRunner {
                                       audioPath: wav.path, status: .completed)
             warned.audioWarning = "写入失败"
             try reopened.upsert(warned)
-            try expect(try Data(contentsOf: wav) == bytes, "pruned warned top-level WAV")
+            let protected = pending.appendingPathComponent(id + ".wav")
+            try expect(try Data(contentsOf: protected) == bytes, "did not protect warned top-level WAV")
+            // Simulate an interrupted promotion of the warned file.
             try Data(id.utf8).write(to: pending.appendingPathComponent(".promoting"))
+            try FileManager.default.moveItem(at: protected, to: wav)
             try reopened.upsert(HistoryEntry(rawText: "触发恢复"))
             try expect(try Data(contentsOf: pending.appendingPathComponent(id + ".wav")) == bytes,
                        "recovery accepted a warned WAV as a committed promotion")

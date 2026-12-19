@@ -39,23 +39,31 @@ package enum ErrorSanitizer {
         return fallback
     }
 
-    static func httpSummary(_ body: String, apiKey: String = "", transcript: String = "") -> String {
+    static func httpSummary(
+        _ body: String, apiKey: String = "", transcript: String = "", hasPrivateContext: Bool = false
+    ) -> String {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let summary: String
         if let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
             let fields = json["error"] as? [String: Any] ?? json
+            // A provider may quote just one history line, a title without its app, or part of a chunk.
+            // Substring replacement cannot reliably remove these, so only return local labels.
+            if hasPrivateContext { return llmErrorSummary(fields) }
             summary = ["type", "code", "message"].compactMap { key -> String? in
                 if let value = fields[key] as? String { return value }
                 return (fields[key] as? NSNumber)?.stringValue
             }.joined(separator: " · ")
         } else {
             // Never preview a truncated JSON object, HTML page, or long unstructured response.
-            guard text.count <= 120, !text.hasPrefix("{"), !text.hasPrefix("["), !text.hasPrefix("<") else {
+            guard !hasPrivateContext, text.count <= 120,
+                  !text.hasPrefix("{"), !text.hasPrefix("["), !text.hasPrefix("<") else {
                 return fallback
             }
             summary = text
         }
-        let safe = transcript.isEmpty ? summary : summary.replacingOccurrences(of: transcript, with: "***")
+        let fence = summary.range(of: #"(?i)<\s*/?\s*(?:recent_history|context|transcript)"#, options: .regularExpression)
+        let prefix = String(summary[..<(fence?.lowerBound ?? summary.endIndex)])
+        let safe = transcript.isEmpty ? prefix : prefix.replacingOccurrences(of: transcript, with: "***")
         return redact(safe, apiKey: apiKey)
     }
 

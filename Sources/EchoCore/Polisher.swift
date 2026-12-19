@@ -879,7 +879,8 @@ public final class OpenAICompatiblePolisher: Sendable {
             }
             try Task.checkCancellation()
             let summary = ErrorSanitizer.httpSummary(
-                String(decoding: errorBody, as: UTF8.self), apiKey: apiKey, transcript: chunk.text
+                String(decoding: errorBody, as: UTF8.self), apiKey: apiKey, transcript: chunk.text,
+                hasPrivateContext: activeApp != nil || recentHistory != nil || chunk.precedingContext != nil
             )
             throw PolishError.httpError(statusCode: response.statusCode, body: summary)
         }

@@ -112,7 +112,14 @@ guard running.allSatisfy({ $0.isTerminated }), runningTargets().isEmpty else {
 
 // One same-volume rename: success leaves the old bundle in staging for cleanup;
 // failure (including an unsupported swap) leaves the original in place.
-let exists = FileManager.default.fileExists(atPath: target)
+let executable = target + "/Contents/MacOS/Echo"
+var info = stat()
+let exists = lstat(target, &info) == 0
+guard exists ? ((info.st_mode & S_IFMT) == S_IFDIR && lstat(executable, &info) == 0 &&
+                (info.st_mode & S_IFMT) == S_IFREG && access(executable, X_OK) == 0) : errno == ENOENT else {
+    fputs("安装已中止：目标路径已变更或不是 Echo 应用。\n", stderr)
+    exit(1)
+}
 let flags = UInt32(exists ? RENAME_SWAP : RENAME_EXCL)
 guard renamex_np(staged, target, flags) == 0 else {
     perror("安装失败，未替换原应用")

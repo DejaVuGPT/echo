@@ -664,6 +664,69 @@ extension TestRunner {
             try expect(!direct.localizedDescription.contains("example-credential"), "direct error description leaked")
         }
 
+        await runTest("polishHTTP400NeverEchoesPromptContext") {
+            let config = LLMConfig(apiKey: "fixture", minCharsToPolish: 0)
+            let raw = "当前口述内容"
+            let title = "未公开窗口标题"
+            let history = "先前的整理稿\n另一条私密记录"
+            var cases: [(body: String, app: String?, recent: String?, expected: String?)] = [
+                ("invalid \(title)", "Echo - \(title)", nil, nil),
+                ("invalid 另一条私密记录", nil, history, nil),
+                (#"{"error":{"code":"invalid_request_error","message":"先前的整理稿"}}"#, nil, history, "请求无效"),
+                (#"{"error":{"type":"未公开窗口标题","message":"当前口述内容"}}"#, title, nil, nil)
+            ]
+            for tag in ["recent_history", "context", "transcript"] {
+                let json = #"{"error":{"message":"invalid <\#(tag)>私密上文</\#(tag)>"}}"#
+                cases.append((json, nil, nil, "invalid"))
+                cases.append(("invalid </\(tag.uppercased())>私密标签后文", nil, nil, "invalid"))
+            }
+            for (body, app, recent, expected) in cases {
+                let http = FixedHTTP(status: 400, body: body)
+                let polisher = OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
+                do {
+                    _ = try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: recent)
+                    throw TestFailure(description: "accepted HTTP 400")
+                } catch let error as PolishError {
+                    guard case .httpError(400, let summary) = error else {
+                        throw TestFailure(description: "wrong HTTP error")
+                    }
+                    if let expected { try expect(summary == expected, "lost safe HTTP diagnostic") }
+                    for value in [raw, title, "先前的整理稿", "另一条私密记录", "私密上文", "私密标签后文"] {
+                        try expect(!summary.contains(value) && !error.localizedDescription.contains(value),
+                                   "HTTP 400 echoed private prompt material")
+                    }
+                }
+            }
+        }
+
+        await runTest("polishHTTP400RejectsUntaggedPrecedingContext") {
+            struct ContextEcho: LLMHTTPTransport {
+                func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+                    let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                    let prompt = (json?["messages"] as? [[String: String]])?.last?["content"] ?? ""
+                    if prompt.contains("<context>\n") {
+                        try expect(prompt.contains("私密前段"), "fixture lacks preceding context")
+                        return try await FixedHTTP(status: 400, body: "invalid 私密前段").stream(for: request)
+                    }
+                    return try await FixedHTTP(body: #"{"choices":[{"message":{"content":"第一段"}}]}"#)
+                        .stream(for: request)
+                }
+            }
+            let config = LLMConfig(apiKey: "fixture", chunkPolishThresholdChars: 200, chunkTargetChars: 200)
+            let polisher = OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: ContextEcho())
+            let text = String(repeating: "甲", count: 195) + "私密前段。" + String(repeating: "乙", count: 200)
+            do {
+                _ = try await polisher.polish(rawTranscript: text)
+                throw TestFailure(description: "missing second-chunk failure")
+            } catch let error as PolishError {
+                guard case .httpError(400, let summary) = error else {
+                    throw TestFailure(description: "wrong second-chunk HTTP error")
+                }
+                try expect(!summary.contains("私密前段") && !error.localizedDescription.contains("私密前段"),
+                           "previous chunk appeared in HTTP diagnostic")
+            }
+        }
+
         await runTest("polishSeamAwareJoiningAndMultiChunkPrompts") {
             let config = LLMConfig(apiKey: "fixture", chunkPolishThresholdChars: 200, chunkTargetChars: 200)
             let a = String(repeating: "甲", count: 199)
