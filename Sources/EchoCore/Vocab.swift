@@ -58,6 +58,26 @@ public struct Vocab: Equatable, Sendable {
         return Vocab(terms: terms, mappings: mappings)
     }
 
+    /// Create without overwriting a user file or following a pre-existing symlink.
+    package static func ensureStarterFile(at url: URL) throws {
+        let starter = """
+        # Echo 个人词表（每行一个词条，支持 错词 -> 正确词）
+        Echo
+        SwiftPM
+        DeepSeek
+        Qwen3-ASR
+        """
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            if errno == EEXIST { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        try handle.write(contentsOf: Data(starter.utf8))
+        try handle.close()
+    }
+
     public static func load(from url: URL) -> Vocab {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else {
             return Vocab()

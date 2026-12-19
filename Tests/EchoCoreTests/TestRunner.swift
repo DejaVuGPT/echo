@@ -23,6 +23,13 @@ func eventually(_ message: String, _ condition: () async -> Bool) async throws {
     }
 }
 
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
+}
+
 // Deliberately non-cooperative: tests can deliver late completions after cancellation.
 actor TestGate {
     private var opened = false

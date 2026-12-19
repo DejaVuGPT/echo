@@ -11,8 +11,8 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/install.sh [options]
 
-Run tests, build build/Echo.app, stop any running Echo process,
-install to /Applications/Echo.app, and relaunch.
+Test and build Echo.app, stage a verified copy, request a normal quit of
+the target app, then atomically install and relaunch. Never force quit.
 
 Options:
   --skip-tests      Skip `swift run echo-tests` before building
@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --dest)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
         echo "Error: --dest requires a directory path" >&2
         exit 1
       fi
@@ -52,35 +52,73 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+mkdir -p "$INSTALL_DIR"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 INSTALL_APP="${INSTALL_DIR%/}/${APP_NAME}.app"
 cd "$ROOT_DIR"
+if [[ "$INSTALL_DIR" -ef "$ROOT_DIR/build" || -L "$INSTALL_APP" ]]; then
+  echo "Error: refuse to install over the build output or a symlink: $INSTALL_APP" >&2
+  exit 1
+fi
+if [[ -e "$INSTALL_APP" && ! -x "$INSTALL_APP/Contents/MacOS/$APP_NAME" ]]; then
+  echo "Error: target is not an Echo application: $INSTALL_APP" >&2
+  exit 1
+fi
 
 if [[ "$SKIP_TESTS" == false ]]; then
   echo "==> Running unit tests..."
-  swift run echo-tests
+  ECHO_CONFIG_DIR="" swift run echo-tests
 fi
 
 "$ROOT_DIR/scripts/build-app.sh"
 
-if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
-  echo "==> Stopping running $APP_NAME..."
-  pkill -x "$APP_NAME" || true
-  for _ in {1..20}; do
-    if ! pgrep -x "$APP_NAME" >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.1
-  done
-  if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
-    pkill -9 -x "$APP_NAME" || true
-    sleep 0.2
-  fi
-fi
+echo "==> Staging $INSTALL_APP..."
+STAGING_DIR="$(mktemp -d "$INSTALL_DIR/.${APP_NAME}.staging.XXXXXXXX")"
+trap 'rm -rf "$STAGING_DIR"' EXIT
+trap 'exit 1' HUP INT TERM
+STAGED_APP="$STAGING_DIR/${APP_NAME}.app"
+ditto "$ROOT_DIR/build/${APP_NAME}.app" "$STAGED_APP"
+codesign --verify --deep --strict "$STAGED_APP"
 
-echo "==> Installing to $INSTALL_APP..."
-mkdir -p "$INSTALL_DIR"
-rm -rf "$INSTALL_APP"
-ditto "$ROOT_DIR/build/${APP_NAME}.app" "$INSTALL_APP"
+# Match the installed path, not just the process name or bundle ID: --dest may
+# select a different copy. terminate() requests normal AppKit termination.
+swift - "$STAGED_APP" "$INSTALL_APP" <<'SWIFT'
+import AppKit
+import Darwin
+
+let staged = CommandLine.arguments[1]
+let target = CommandLine.arguments[2]
+let targetURL = URL(fileURLWithPath: target).resolvingSymlinksInPath()
+
+func runningTargets() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications.filter {
+        !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == targetURL.path
+    }
+}
+
+let running = runningTargets()
+if !running.isEmpty {
+    print("==> 请求正在运行的 Echo 正常退出…")
+    let deadline = ProcessInfo.processInfo.systemUptime + 8
+    for app in running { _ = app.terminate() }
+    while running.contains(where: { !$0.isTerminated }) && ProcessInfo.processInfo.systemUptime < deadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+    }
+}
+guard running.allSatisfy({ $0.isTerminated }), runningTargets().isEmpty else {
+    fputs("安装已中止：请先结束录音并手动退出 Echo 后再重试。\n", stderr)
+    exit(1)
+}
+
+// One same-volume rename: success leaves the old bundle in staging for cleanup;
+// failure (including an unsupported swap) leaves the original in place.
+let exists = FileManager.default.fileExists(atPath: target)
+let flags = UInt32(exists ? RENAME_SWAP : RENAME_EXCL)
+guard renamex_np(staged, target, flags) == 0 else {
+    perror("安装失败，未替换原应用")
+    exit(1)
+}
+SWIFT
 
 if [[ "$LAUNCH_APP" == true ]]; then
   echo "==> Launching $INSTALL_APP..."

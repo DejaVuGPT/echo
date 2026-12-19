@@ -27,6 +27,18 @@ public struct ASRConfig: Codable, Equatable, Sendable {
         self.vadSilenceMs = vadSilenceMs
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = ASRConfig()
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? defaults.provider
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint) ?? defaults.endpoint
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
+        apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv
+        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? defaults.vadThreshold
+        vadSilenceMs = try c.decodeIfPresent(Int.self, forKey: .vadSilenceMs) ?? defaults.vadSilenceMs
+    }
+
     public func resolvedAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
@@ -115,6 +127,13 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public init(key: String = "e", modifiers: [String] = ["option"]) {
         self.key = key
         self.modifiers = modifiers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = HotkeyConfig()
+        key = try c.decodeIfPresent(String.self, forKey: .key) ?? defaults.key
+        modifiers = try c.decodeIfPresent([String].self, forKey: .modifiers) ?? defaults.modifiers
     }
 }
 

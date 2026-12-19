@@ -14,10 +14,12 @@ package enum ErrorSanitizer {
         // Inspect decoded path separators and whitespace too (e.g. Bearer%20…).
         guard let path = parts.percentEncodedPath.removingPercentEncoding else { return "无效地址" }
         let credential = #"(?i)sk-|/(?:bearer|(?:api[ _-]?)?key|(?:access[ _-]?)?token|authorization|password)[/\s:=_-]"#
-        if (!apiKey.isEmpty && path.contains(apiKey)) || path.range(of: credential, options: .regularExpression) != nil {
+        // Adjacent URLs without whitespace can otherwise leave the second userinfo in the first path.
+        if path.contains("://") || (!apiKey.isEmpty && path.contains(apiKey))
+            || path.range(of: credential, options: .regularExpression) != nil {
             parts.path = "/***"
         }
-        return redact(parts.string ?? "无效地址", apiKey: apiKey)
+        return redactSecrets(parts.string ?? "无效地址", apiKey: apiKey)
     }
 
     private static let fallback = "上游服务未提供可显示的错误摘要"
@@ -57,13 +59,26 @@ package enum ErrorSanitizer {
         return redact(safe, apiKey: apiKey)
     }
 
+    private static let embeddedURL = try? NSRegularExpression(pattern: #"(?i)(?:https?|wss?)://[^\s<>"]+"#)
+
     static func redact(_ message: String, apiKey: String = "") -> String {
+        guard let embeddedURL else { return fallback }
+        let text = NSMutableString(string: message)
+        let matches = embeddedURL.matches(in: message, range: NSRange(location: 0, length: text.length))
+        for match in matches.reversed() {
+            let summary = endpointSummary(text.substring(with: match.range), apiKey: apiKey)
+            text.replaceCharacters(in: match.range, with: summary)
+        }
+        return redactSecrets(text as String, apiKey: apiKey)
+    }
+
+    // endpointSummary also uses this pass; do not scan the sanitized URL recursively.
+    private static func redactSecrets(_ message: String, apiKey: String) -> String {
         var text = message
         for pattern in [
             #"(?i)bearer\s+["']?[^\s,;"']+"#,
             #"(?i)sk-[a-z0-9_./+=-]+"#,
-            #"(?i)(api[ _-]?key|(?:access[_-]?)?token|authorization|password)\b["']?\s*[:=]\s*["']?[^\s,;"']+"#,
-            #"(?i)(?:https?|wss?)://[^/\s@]+@"#
+            #"(?i)(api[ _-]?key|(?:access[_-]?)?token|authorization|password)\b["']?\s*[:=]\s*["']?[^\s,;"']+"#
         ] {
             text = text.replacingOccurrences(of: pattern, with: "***", options: .regularExpression)
         }

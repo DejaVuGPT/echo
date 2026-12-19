@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -46,6 +47,44 @@ class CLITests(unittest.TestCase):
         self.assertTrue((self.config_dir / "history").is_dir())
         self.assertTrue((self.config_dir / "recordings/pending").is_dir())
         self.assertFalse(list(self.config_dir.rglob("*.wav")))
+
+    def test_failed_asr_only_promises_retention_when_saved(self):
+        sample = self.root / "sample.pcm"
+        sample.write_bytes(bytes(3200))
+        # Reserve a non-listening loopback port: ASR starts, but no service can receive audio.
+        with socket.socket() as unavailable:
+            unavailable.bind(("127.0.0.1", 0))
+            self.env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            self.config = {"asr": {"endpoint": f"ws://127.0.0.1:{unavailable.getsockname()[1]}/offline"},
+                           "llm": {"enabled": False}}
+            for save in (False, True):
+                with self.subTest(save=save):
+                    flags = ["--save-history"] if save else []
+                    result = self.invoke("replay", "--fast", *flags, sample)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("识别", result.stderr)
+                    self.assertNotIn("历史菜单", result.stderr)
+                    self.assertNotIn("录音已留底", result.stderr)
+                    self.assertEqual("录音已保留" in result.stderr, save)
+                    self.assertFalse(list(self.root.glob("echo-replay-*")))
+                    if not save:
+                        self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
+                    else:
+                        entry = json.loads((self.config_dir / "history/entries.jsonl").read_text())
+                        self.assertEqual(entry["status"], "asr_failed")
+                        self.assertIn(entry["errorMessage"], result.stderr)
+                        self.assertTrue(Path(entry["audioPath"]).is_file())
+
+    def test_doctor_accepts_partial_asr_and_hotkey(self):
+        self.config = {"asr": {"apiKey": "offline-fixture"}, "hotkey": {"key": "r"}}
+        result = self.invoke("doctor")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("ASR Key：已配置", result.stdout)
+        self.assertIn("ASR 节点：wss://dashscope.aliyuncs.com/api-ws/v1/realtime", result.stdout)
+        self.assertIn("Option+R", result.stdout)
+        self.assertNotIn("offline-fixture", result.stdout + result.stderr)
+        self.assertNotIn("?model=", result.stdout)
+        self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
 
     def test_doctor_redacts_path_credentials(self):
         self.config["llm"]["apiKey"] = "llm-offline-value"

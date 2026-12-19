@@ -119,6 +119,63 @@ extension TestRunner {
             }
         }
 
+        await runTest("menuClockToastPriorityAndMissingLLMKey") {
+            let calendar = Calendar.current
+            let noon = calendar.date(bySettingHour: 12, minute: 34, second: 0, of: Date())!
+            let yesterday = calendar.date(byAdding: .day, value: -1, to: noon)!
+            let fmt = HistoryMenuTime()
+            try expect(fmt.string(from: noon) == "12:34", "today should show only the time")
+            let expected = DateFormatter()
+            expected.locale = Locale(identifier: "en_US_POSIX")
+            expected.dateFormat = "MM-dd HH:mm"
+            try expect(fmt.string(from: yesterday) == expected.string(from: yesterday), "prior day needs a date")
+            for mode in [OverlayMode.recording, .polishing] {
+                try expect(!mode.allowsToast(from: .menu), "history copy displaced active session")
+                try expect(mode.allowsToast(from: .session), "completion toast suppressed")
+            }
+            for mode in [OverlayMode.hidden, .toast(message: "提示", isError: false)] {
+                try expect(mode.allowsToast(from: .menu), "idle menu toast suppressed")
+            }
+            let llm = LLMConfig(apiKey: "  ", apiKeyEnv: "TEST_KEY")
+            let warning = llm.missingKeyWarning(environment: [:])
+            try expect(warning?.contains("llm.enabled=false") == true, "no ASR-only guidance")
+            try expect(llm.missingKeyWarning(environment: ["TEST_KEY": "fixture"]) == nil, "ignored env key")
+            try expect(LLMConfig(apiKey: "fixture").missingKeyWarning(environment: [:]) == nil, "ignored config key")
+            try expect(LLMConfig(enabled: false).missingKeyWarning(environment: [:]) == nil, "warned when disabled")
+        }
+
+        await runTest("starterVocabIsPrivateAndDoesNotReplaceFiles") {
+            let file = root.appendingPathComponent("starter.txt")
+            try Vocab.ensureStarterFile(at: file)
+            let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+            try expect(mode == 0o600 && Vocab.load(from: file).terms.contains("Echo"), "invalid starter vocabulary")
+            try Data("自定义".utf8).write(to: file)
+            try Vocab.ensureStarterFile(at: file)
+            try expect(Vocab.load(from: file).terms == ["自定义"], "starter overwrote existing vocabulary")
+            let link = root.appendingPathComponent("vocab-link.txt")
+            let missing = root.appendingPathComponent("absent.txt")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: missing)
+            try Vocab.ensureStarterFile(at: link)
+            try expect(!FileManager.default.fileExists(atPath: missing.path), "starter followed a dangling symlink")
+        }
+
+        await runTest("upstreamErrorURLsRedactedBeforeDisplay") {
+            for scheme in ["http", "https", "ws", "wss"] {
+                let url = "\(scheme)://user:pass@example.invalid:8443/path?signature=private#fragment"
+                let message = PolishError.httpError(statusCode: 403, body: "失败🙂 \(url) retry").localizedDescription
+                try expect(message.contains("\(scheme)://example.invalid:8443/path retry"), "lost safe endpoint")
+                for secret in ["user", "pass", "private", "signature", "fragment", "?", "#"] {
+                    try expect(!message.contains(secret), "embedded endpoint leaked private fields")
+                }
+            }
+            let adjacent = "failed https://a.invalid/v1,ws://user:pass@b.invalid/v2?signature=private"
+            let hint = PolishError.httpError(statusCode: 403, body: adjacent).localizedDescription
+            try expect(!hint.contains("user:pass") && !hint.contains("private"), "adjacent URL leaked credentials")
+            let body = #"{"error":{"message":"🙂 https://a.invalid/x?secret=first and ws://b.invalid/y#second"}}"#
+            let multiple = PolishError.httpError(statusCode: 400, body: body).localizedDescription
+            try expect(multiple.hasSuffix("🙂 https://a.invalid/x and ws://b.invalid/y"), "bad multiple-URL redaction")
+        }
+
         await runTest("configAPIKeyResolutionPrefersDirectOverEnv") {
             let asrDirect = ASRConfig(apiKey: "direct-key", apiKeyEnv: "TEST_ASR_KEY")
             try expect(asrDirect.resolvedAPIKey(environment: ["TEST_ASR_KEY": "env-key"]) == "direct-key", "direct key should win")
@@ -132,6 +189,17 @@ extension TestRunner {
 
         await runTest("partialConfigPreservesDefaultsAndExplicitThinking") {
             let decoder = JSONDecoder()
+            let omitted = try decoder.decode(EchoConfig.self, from: Data(#"{"asr":{},"hotkey":{}}"#.utf8))
+            try expect(omitted == EchoConfig(), "empty ASR or hotkey lost defaults")
+            let fields = #"{"asr":{"apiKey":"fixture","vadThreshold":0.3},"hotkey":{"key":"r"}}"#
+            let customFields = try decoder.decode(EchoConfig.self, from: Data(fields.utf8))
+            try expect(customFields.asr == ASRConfig(apiKey: "fixture", vadThreshold: 0.3), "partial ASR mismatch")
+            try expect(customFields.hotkey == HotkeyConfig(key: "r"), "missing default modifiers")
+            let modifiers = try decoder.decode(HotkeyConfig.self, from: Data(#"{"modifiers":["shift"]}"#.utf8))
+            try expect(modifiers == HotkeyConfig(modifiers: ["shift"]), "missing default key")
+            for invalid in [#"{"asr":{"vadSilenceMs":"bad"}}"#, #"{"hotkey":{"modifiers":"option"}}"#] {
+                try expect((try? decoder.decode(EchoConfig.self, from: Data(invalid.utf8))) == nil, "ignored bad type")
+            }
             let empty = try decoder.decode(EchoConfig.self, from: Data(#"{"llm":{}}"#.utf8))
             try expect(empty == EchoConfig(), "empty LLM block changed default credentials, model or limits")
             let partial = try decoder.decode(EchoConfig.self, from: Data(#"{"llm":{"disableThinking":false,"chunkTargetChars":600}}"#.utf8))

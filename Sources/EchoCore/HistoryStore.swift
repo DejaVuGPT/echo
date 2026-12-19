@@ -86,11 +86,13 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
 public final class HistoryStore: @unchecked Sendable {
     private let fileURL: URL
     let recordingsDir: URL
+    // Writers may briefly take snapshotLock, never the reverse. No I/O under snapshotLock.
+    private let transactionLock = NSLock()
+    private var activeAudioPaths: Set<String> = []
+    private let snapshotLock = NSLock()
+    private var entries: [HistoryEntry] = []
     private var limit: Int
     private var keepRecordings: Int
-    private var activeAudioPaths: Set<String> = []
-    private let lock = NSLock()
-    private var entries: [HistoryEntry] = []
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -119,25 +121,32 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     public func recent(limit maxCount: Int? = nil) -> [HistoryEntry] {
-        lock.withLock {
-            let effective = maxCount.map { min(limit, max(0, $0)) } ?? limit
-            return Array(entries.prefix(effective))
-        }
+        recentPage(limit: maxCount ?? .max).items
+    }
+
+    public func recentPage(limit pageSize: Int) -> (items: [HistoryEntry], totalCount: Int) {
+        let (snapshot, cap) = snapshotLock.withLock { (entries, limit) }
+        let total = min(snapshot.count, cap)
+        return (Array(snapshot.prefix(min(total, max(0, pageSize)))), total)
+    }
+
+    private func publish(_ snapshot: [HistoryEntry]) {
+        snapshotLock.withLock { entries = snapshot }
     }
 
     public func updateRetention(limit: Int, keepRecordings: Int) {
-        lock.withLock {
+        snapshotLock.withLock {
             self.limit = max(1, limit)
             self.keepRecordings = max(0, keepRecordings)
         }
     }
 
     public func registerActiveAudioPath(_ path: String) {
-        lock.withLock { _ = activeAudioPaths.insert(path) }
+        transactionLock.withLock { _ = activeAudioPaths.insert(path) }
     }
 
     public func unregisterActiveAudioPath(_ path: String) {
-        lock.withLock { _ = activeAudioPaths.remove(path) }
+        transactionLock.withLock { _ = activeAudioPaths.remove(path) }
     }
 
     public func upsert(_ entry: HistoryEntry) throws {
@@ -146,9 +155,12 @@ public final class HistoryStore: @unchecked Sendable {
 
     // The sibling lock survives atomic replacement of entries.jsonl. No network work under either lock.
     @discardableResult
-    func commit(_ proposed: HistoryEntry, replacing original: HistoryEntry? = nil) throws -> HistoryEntry {
-        lock.lock()
-        defer { lock.unlock() }
+    package func commit(
+        _ proposed: HistoryEntry, replacing original: HistoryEntry? = nil,
+        beforeFileLock: (() -> Void)? = nil
+    ) throws -> HistoryEntry {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
         let fm = FileManager.default
         try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
@@ -156,25 +168,27 @@ public final class HistoryStore: @unchecked Sendable {
         guard fd >= 0 else { throw posixError() }
         defer { close(fd) }
         guard fchmod(fd, 0o600) == 0 else { throw posixError() }
+        beforeFileLock?()
         while flock(fd, LOCK_EX) != 0 {
             if errno != EINTR { throw posixError() }
         }
         defer { flock(fd, LOCK_UN) }
 
         if original != nil { try Task.checkCancellation() }
+        let (snapshot, limit, keepRecordings) = snapshotLock.withLock { (entries, self.limit, self.keepRecordings) }
         var disk = try loadFromDisk()
         try recoverPromotionLocked(disk)
         var entry = proposed
         let index = disk.firstIndex { $0.id == entry.id }
         if let index {
             let current = disk[index]
-            let base = original ?? entries.first(where: { $0.id == entry.id })
+            let base = original ?? snapshot.first(where: { $0.id == entry.id })
             let stale = base?.matchesSnapshot(current) != true
             let writesSuccess = entry.status == .completed && entry.hasPolishedText
             // Compare against the input snapshot, even if a concurrent writer refreshed our cache.
             // A successful result may supersede a failure, but never a newer successful result.
             if (current.hasPolishedText && !writesSuccess) || (stale && (current.hasPolishedText || !writesSuccess)) {
-                entries = disk
+                publish(disk)
                 return current
             }
             // A successful retry may race a pass-through that already moved the WAV.
@@ -185,16 +199,16 @@ public final class HistoryStore: @unchecked Sendable {
             disk.remove(at: index)
         } else if original != nil {
             // First polish and retries are updates only. Do not promote audio for an evicted draft.
-            entries = disk
+            publish(disk)
             throw CocoaError(.fileNoSuchFile)
         }
 
         let pending = try promoteIfCleanLocked(&entry)
+        disk.insert(entry, at: min(index ?? 0, limit - 1))
+        let next = Array(disk.prefix(limit))
         do {
-            disk.insert(entry, at: min(index ?? 0, limit - 1))
-            let next = Array(disk.prefix(limit))
             try saveToDiskLocked(next, isConditionalUpdate: original != nil)
-            entries = next
+            publish(next)
         } catch {
             if let pending, let path = entry.audioPath {
                 // Leave the marker in place if rollback fails; the next writer must recover before pruning.
@@ -205,7 +219,7 @@ public final class HistoryStore: @unchecked Sendable {
             throw error
         }
         if pending != nil { try? fm.removeItem(at: promotionMarker) }
-        pruneOldRecordingsLocked()
+        pruneOldRecordingsLocked(entries: next, keepRecordings: keepRecordings)
         return entry
     }
 
@@ -289,7 +303,7 @@ public final class HistoryStore: @unchecked Sendable {
         guard rename(temp.path, fileURL.path) == 0 else { throw posixError() }
     }
 
-    private func pruneOldRecordingsLocked() {
+    private func pruneOldRecordingsLocked(entries: [HistoryEntry], keepRecordings: Int) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: recordingsDir,

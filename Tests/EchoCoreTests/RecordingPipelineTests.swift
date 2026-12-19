@@ -18,13 +18,6 @@ private actor Signal {
     }
 }
 
-private final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set() { lock.withLock { value = true } }
-    var isSet: Bool { lock.withLock { value } }
-}
-
 private struct TestASR: RealtimeASRSession {
     var text = "离线"
     var confirmed = true
@@ -210,6 +203,36 @@ extension TestRunner {
             }
             try expect(progressed.isSet && result?.textToOutput == "离线。", "missing or out-of-order progress")
             try expect(try f.diskEntry().activeApp == "Echo - 标题", "history did not retain updated window title")
+        }
+
+        await runTest("pipelineStopPIDRejectsStaleWindowAndHistory") {
+            let cases: [(pid_t?, pid_t?, String?, String?, String?)] = [
+                (1, 1, "Echo", "Echo - 初始标题", "前条整理稿"),
+                (1, 2, "新应用", "新应用", nil),
+                (1, 2, "Echo", "Echo", nil),
+                (1, nil, nil, nil, nil),
+                (nil, 2, "Echo", "Echo", nil),
+                (nil, nil, nil, nil, nil)
+            ]
+            for (start, target, name, expectedLabel, expectedHistory) in cases {
+                let f = try RecordingFixture(root)
+                try f.store.upsert(HistoryEntry(createdAt: Date().addingTimeInterval(-10), activeApp: "Echo",
+                                                rawText: "前条", polishedText: "前条整理稿", status: .completed))
+                let pipe = f.pipeline { raw, app, recent, _ in
+                    try expect(app == expectedLabel && recent == expectedHistory, "old app context reached LLM")
+                    return PolishResult(text: raw + "。", latencyMs: 1)
+                }
+                try await f.record(pipe)
+                await pipe.updateActiveApp("Echo - 初始标题")
+                await pipe.updateActiveApp(startPID: start, targetPID: target, targetName: name)
+                if start == nil || start != target {
+                    await pipe.updateActiveApp("Echo - 迟到标题")
+                }
+                let result = try await pipe.finishAndPolish()
+                try expect(result?.entry.status == .completed && result?.usedRawFallback == false,
+                           "polish failed on stop context")
+                try expect(try f.diskEntry().activeApp == expectedLabel, "saved the wrong app context")
+            }
         }
 
         await runTest("pipelineDefaultsToHistoryStoreRecordingDirectory") {
@@ -422,8 +445,9 @@ extension TestRunner {
                 let pipe = f.pipeline(asr: asr)
                 try await f.record(pipe)
                 let error = try await expectedFailure { try await pipe.finishAndPolish() }
-                try expect(error.localizedDescription.contains("录音已留底"), "missing recovery hint")
                 let saved = try f.diskEntry()
+                try expect(error.localizedDescription == saved.errorMessage &&
+                           !error.localizedDescription.contains("录音已留底"), "core error promised persistent recovery")
                 try expect(saved.status == .asrFailed && saved.errorMessage != nil && saved.rawText.isEmpty,
                            "ASR failure not persisted")
                 try f.store.upsert(HistoryEntry(rawText: "后续记录"))
@@ -491,8 +515,11 @@ extension TestRunner {
             let saved = try f.diskEntry()
             try expect(saved.status == .asrFailed && saved.errorMessage == failure.localizedDescription,
                        "lost ASR server error in history")
-            try expect(error.localizedDescription.contains(failure.localizedDescription)
-                       && error.localizedDescription.contains("录音已留底"), "missing server reason or recovery hint")
+            guard case PipelineFailure.asrFailed(let reason) = error else {
+                throw TestFailure(description: "app cannot distinguish persisted ASR failures")
+            }
+            try expect(reason == failure.localizedDescription && error.localizedDescription == reason,
+                       "core ASR failure must contain just the reason")
             try f.verifyAudio(saved)
         }
 

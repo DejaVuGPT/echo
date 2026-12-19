@@ -62,8 +62,12 @@ cd echo
 
 1. 运行离线单元测试确认环境正常（如需跳过可加 `--skip-tests`）
 2. 编译 Release 版本并打包成 `build/Echo.app`（自动写入当前 Git 版本号）
-3. 停止旧进程并安装到 `/Applications/Echo.app`
-4. 自动启动 Echo，顶部菜单栏会出现麦克风图标
+3. 将新包复制到目标目录下的临时目录并验证签名，确认目标应用已退出后再原子替换，默认安装到 `/Applications/Echo.app`
+4. 自动启动 Echo；加 `--no-launch` 可只安装不启动
+
+更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。复制、签名验证或原子替换失败时，旧包保留在原处。
+
+可用 `--dest <目录>` 指定安装位置，例如 `./scripts/install.sh --dest "$HOME/Applications" --no-launch`。用 `-h` 或 `--help` 查看参数。
 
 以后代码更新时，只需在仓库目录再次执行：
 
@@ -83,13 +87,24 @@ chmod 600 ~/.config/echo/config.json
 
 在 `~/.config/echo/config.json` 中填入你的 API Key（也可以留空 `apiKey`，通过环境变量 `DASHSCOPE_API_KEY` 和 `OLLAMA_API_KEY` / `DEEPSEEK_API_KEY` 提供）。完整示例与常见服务商配置见下文「配置说明」。
 
+如果只需要 ASR，请显式设置 `llm.enabled = false`。润色默认开启，未配置 LLM Key 时菜单顶部会提示；需要润色的录音会因润色失败而留在 `recordings/pending/`，即使已回退输出原文，也不会按普通录音配额清理。
+
+仅识别的最小配置示例（在 `asr.apiKey` 中填写百炼 Key，或用环境变量提供）：
+
+```json
+{
+  "asr": { "apiKey": "" },
+  "llm": { "enabled": false }
+}
+```
+
 成本参考：按作者本人重度使用核算，每月的 API 费用大约在 20 元人民币左右，其中约 90% 是实时 ASR 语音识别的花费，润色调用占比很小；普通用户日常使用的话，每月预计在 10 元人民币以内。
 
 ### 第四步：授予权限并开始使用
 
 1. 首次按下 `Option+E`（默认快捷键）时，macOS 会请求「麦克风」权限，点击允许。
 2. 如需识别完成后自动粘贴上屏，点击菜单栏里的「开启辅助功能权限」，在「系统设置 -> 隐私与安全性 -> 辅助功能」中勾选 Echo。未开启辅助功能权限时，Echo 仍可正常识别并自动复制到剪贴板，手动按 `Cmd+V` 粘贴即可。
-3. 使用方式：按一次 `Option+E` 开始说话，说完再按一次 `Option+E` 结束并上屏；录音或整理期间随时按 `Esc` 取消。
+3. 使用方式：按一次 `Option+E` 开始说话，说完再按一次 `Option+E` 结束并上屏。录音时按 `Esc` 取消本次采集；整理时取消不会丢失已保存的原文。录音或整理时从「最近记录」复制，剪贴板仍会更新，提示不会遮住声波或进度。
 
 ## 创建本地自签名证书（强烈推荐）
 
@@ -124,7 +139,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ## 配置说明
 
-配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。
+配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层及 `asr`、`llm`、`hotkey` 都可以只填要修改的字段。缺省或 `null` 的字段使用默认值，类型错误仍会报错。例如 `{"hotkey":{"key":"r"}}` 使用默认修饰键，对应 `Option+R`。
 
 ### 常见润色服务端点配置
 
@@ -173,7 +188,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 4. 关闭润色，仅使用实时语音识别原文
 
-将 `"llm.enabled"` 设为 `false` 即可跳过大模型整理，直接输出 ASR 原文。
+在 `llm` 对象内设置 `"enabled": false`，直接输出 ASR 原文。「重新润色并复制」也会禁用；重新开启后可手动整理短句。取消或跳过重试不会改写历史。
 
 ### 常用配置项说明
 
@@ -182,6 +197,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `asr.endpoint` | 百炼 `qwen3-asr-flash-realtime` | 实时语音识别 WebSocket 地址 |
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
 | `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
+| `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
 | `llm.minCharsToPolish` | `4` | 短于该字数的口述跳过自动润色；启用润色时，菜单「重新润色并复制」不受此限制 |
 | `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发润色，优先在段落和句末切分 |
 | `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
@@ -192,6 +208,8 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `interactionSounds` | `false` | 是否播放开始、结束与取消提示音 |
 | `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（毫秒，最低 80） |
 | `fallbackToRawOnPolishError` | `true` | 润色失败时是否自动回退输出 ASR 原文 |
+
+长稿达到阈值后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。若服务端报错、截断或拦截任一段，整次润色按失败处理，不输出半稿。
 
 ### 自定义全局快捷键
 
@@ -229,11 +247,13 @@ Swfit -> Swift
 
 音频会发送给你配置的 ASR 服务。开启润色时，Echo 会将转写原文和词表提示发送给配置的 LLM，还可能随请求发送前台应用名和当前前台窗口标题。对于不超过 120 字的短句，还可能附带同一应用近 3 分钟内已完成润色且无告警的上文（最多 2 条、合计 200 字）。取消整理、处理失败或跳过润色的记录不会作为上文发送。
 
+如果开始和停录时的前台应用 PID 不同，或任一 PID 无法确认，Echo 会舍弃原窗口标题，不附带最近历史，最多使用停录时可确认的应用名。停录后再切换应用，或无法确认粘贴目标时，只复制不自动粘贴。
+
 默认目录为 `~/.config/echo/`（可通过环境变量 `ECHO_CONFIG_DIR` 切换隔离目录）：
 
 - `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
-- `~/.config/echo/vocab.txt`：个人词表与误听纠错映射
-- `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿）；菜单栏下拉列表固定只展示最新 20 条（超过 20 条时显示 `最近记录（20 / 总数）`），避免下拉菜单过长或卡顿
+- `~/.config/echo/vocab.txt`（首次创建时 `0600`）：个人词表与误听纠错映射
+- `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿）；菜单从最近一次已发布的内存快照读取最新 20 条及总数，不等待磁盘提交。超过 20 条时显示 `最近记录（20 / 总数）`。当天显示 `HH:mm`，其他日期显示 `MM-dd HH:mm`
 - `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别或润色失败、原文待整理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
 
@@ -243,7 +263,7 @@ Swfit -> Swift
 
 ### 离线只读检查
 
-`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 只输出端点协议、主机、端口与路径，自动脱敏凭据和查询参数：
+`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 只输出端点协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏：
 
 ```bash
 swift run echo-cli doctor
@@ -267,7 +287,7 @@ swift run echo-cli history --all    # 查看全部本地历史
 )
 ```
 
-`replay` 默认使用独立临时历史与录音目录，结束后自动清理；只有显式传入 `--save-history` 才写入目标配置目录。
+`replay` 默认使用独立临时历史与录音目录（等同于 `--no-history`），结束后自动清理。识别失败时只报告原因，不提示已留底。只有显式传入 `--save-history` 才写入目标配置目录；识别失败且已保存录音时，会提示查看该目录下的 `recordings/pending/`。
 
 使用 `scripts/benchmark-samples.py <样本目录> --config <配置文件>` 联网评测时，脚本不复制配置中的 `apiKey` 或 `apiKeyEnv`。标准 HTTPS 端点 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com` 分别使用 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。自定义润色端点必须另传 `--llm-api-key-env <环境变量名>`，不要传密钥本身。
 
@@ -280,12 +300,14 @@ swift run echo-cli history --all    # 查看全部本地历史
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli
 python3 -m unittest Tests/test_cli.py
+bash -n scripts/install.sh
 ./scripts/build-app.sh
+git diff --check
 ```
 
 - 覆盖率门禁统计 `Sources/EchoCore/*.swift` 全部核心文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
 - `./scripts/build-app.sh` 只生成当前工作区的 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
-- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时自动执行上述离线验证。
+- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 仅检查安装脚本语法，不执行安装。
 
 ## 延伸文档
 

@@ -4,12 +4,7 @@ import SwiftUI
 
 @MainActor
 final class OverlayModel: ObservableObject {
-    enum Mode: Equatable {
-        case hidden
-        case recording
-        case polishing
-        case toast(message: String, isError: Bool)
-    }
+    typealias Mode = OverlayMode
 
     static let barCount = 15
     private static let centerWeights: [CGFloat] = [
@@ -292,7 +287,8 @@ final class WaveformOverlayController {
         model.polishingStage = stage
     }
 
-    func showToast(_ message: String, isError: Bool = false, duration: Double = 2.2) {
+    func showToast(_ message: String, isError: Bool = false, duration: Double = 2.2, source: ToastSource = .session) {
+        guard model.mode.allowsToast(from: source) else { return }
         hideWorkItem?.cancel()
         model.mode = .toast(message: message, isError: isError)
         presentPanel()

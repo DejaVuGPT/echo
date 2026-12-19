@@ -196,6 +196,62 @@ extension TestRunner {
             try expect(reopened.recent().map(\.id) == [entry.id], "damaged lines hid valid history")
         }
 
+        await runTest("historyPagesClampCountsAndRetainSnapshots") {
+            let dir = root.appendingPathComponent("pages")
+            let store = HistoryStore(fileURL: dir.appendingPathComponent("entries.jsonl"), recordingsDir: dir)
+            try expect(store.recentPage(limit: 20).totalCount == 0, "empty store reported entries")
+            for i in 0..<23 {
+                let date = Date(timeIntervalSince1970: 1_700_000_000 + Double(i))
+                try store.upsert(HistoryEntry(id: String(i), createdAt: date, rawText: "记录"))
+            }
+            let page = store.recentPage(limit: 20)
+            try expect(page.items.count == 20 && page.totalCount == 23, "menu page lost the total")
+            try expect(page.items.first?.id == "22" && page.items.last?.id == "3", "wrong page order")
+            for size in [-1, 0] {
+                let empty = store.recentPage(limit: size)
+                try expect(empty.items.isEmpty && empty.totalCount == 23, "bad empty page")
+            }
+            store.updateRetention(limit: 3, keepRecordings: 0)
+            let capped = store.recentPage(limit: .max)
+            try expect(capped.totalCount == 3 && capped.items == store.recent(), "retention not reflected in page")
+            try expect(page.items.count == 20 && page.totalCount == 23, "previous snapshot mutated")
+        }
+
+        await runTest("historyReadsDoNotWaitForBlockedDiskWriter") {
+            let dir = root.appendingPathComponent("blocked-writer")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            let store = HistoryStore(fileURL: file, recordingsDir: dir)
+            let old = HistoryEntry(rawText: "已发布")
+            try store.upsert(old)
+            let fd = open(file.appendingPathExtension("lock").path, O_RDWR | O_CLOEXEC)
+            guard fd >= 0 else { throw TestFailure(description: "missing writer lock") }
+            defer { close(fd) }
+            try expect(flock(fd, LOCK_EX | LOCK_NB) == 0, "cannot hold sibling lock")
+
+            let started = Flag()
+            let committed = Flag()
+            let read = Flag()
+            let new = HistoryEntry(rawText: "写入中")
+            DispatchQueue.global().async {
+                let result = try? store.commit(new, beforeFileLock: { started.set() })
+                if result?.id == new.id { committed.set() }
+            }
+            try await eventually("writer did not enter the transaction") { started.isSet }
+            DispatchQueue.global().async {
+                store.updateRetention(limit: 2, keepRecordings: 0)
+                let page = store.recentPage(limit: 20)
+                if page.totalCount == 1 && page.items.map(\.id) == [old.id] && store.recent().first?.id == old.id {
+                    read.set()
+                }
+            }
+            try await eventually("read blocked by writer or saw an uncommitted entry") { read.isSet }
+            try expect(!committed.isSet, "writer bypassed flock")
+            try expect(flock(fd, LOCK_UN) == 0, "failed to release sibling lock")
+            try await eventually("writer failed after release") { committed.isSet }
+            let latest = store.recentPage(limit: 1)
+            try expect(latest.totalCount == 2 && latest.items.first?.id == new.id, "commit not published atomically")
+        }
+
         await runTest("historyWritersMergeUnderPrivateSiblingLock") {
             let dir = root.appendingPathComponent("writers")
             let file = dir.appendingPathComponent("entries.jsonl")

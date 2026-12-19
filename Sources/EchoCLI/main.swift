@@ -29,6 +29,9 @@ struct EchoCLI {
             }
         } catch {
             fputs("错误：\(error.localizedDescription)\n", stderr)
+            if command == "replay", args.contains("--save-history"), case PipelineFailure.asrFailed = error {
+                fputs("录音已保留在 recordings/pending/。\n", stderr)
+            }
             exit(1)
         }
     }
@@ -208,20 +211,19 @@ struct EchoCLI {
         }
         let config = try ConfigLoader.readIfPresent() ?? EchoConfig()
         let store = HistoryStore(limit: config.historyLimit, keepRecordings: config.keepAudioRecordings)
-        let allItems = store.recent()
-        if allItems.isEmpty {
+        let defaultLimit = 20
+        let (items, totalCount) = store.recentPage(limit: showAll ? .max : defaultLimit)
+        if items.isEmpty {
             print("暂无历史记录。")
             return
         }
-        let defaultLimit = 20
-        let items = showAll ? allItems : Array(allItems.prefix(defaultLimit))
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm:ss"
         for (idx, item) in items.enumerated() {
             print("[\(idx + 1)] \(fmt.string(from: item.createdAt)) (\(String(format: "%.1fs", item.durationSeconds)), \(item.status.rawValue)) \(item.preview)")
         }
-        if !showAll && allItems.count > defaultLimit {
-            print("仅展示最近 \(defaultLimit) 条（共 \(allItems.count) 条），加 --all 查看全部。")
+        if !showAll && totalCount > defaultLimit {
+            print("仅展示最近 \(defaultLimit) 条（共 \(totalCount) 条），加 --all 查看全部。")
         }
     }
 }

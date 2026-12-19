@@ -199,7 +199,7 @@ extension TestRunner {
                     let result = try await pipe.finishAndPolish(skipPolish: true)
                     try expect(hasPartial && result?.entry.asrWarning != nil, "malformed ASR accepted as normal")
                 } catch {
-                    try expect(!hasPartial && error.localizedDescription.contains("录音已留底"), "wrong protocol failure")
+                    try expect(!hasPartial && error.localizedDescription == "识别连接异常", "wrong protocol failure")
                 }
                 let asr = try await client.finish(waitTimeoutSeconds: 1)
                 try expect(asr.encounteredTransportError && asr.serverConfirmedFinish, "protocol fault erased by finish")
@@ -455,6 +455,20 @@ extension TestRunner {
                 } catch ASRError.serverError(let code, let message) {
                     try expect(!partial && code == "Quota" && message == "limit reached", "lost server error")
                 }
+            }
+        }
+
+        await runTest("asrRedactsEmbeddedEndpointBeforeThrowing") {
+            let socket = TestSocket()
+            let client = SocketPlan(socket).client(handshake: 10_000)
+            try await client.start()
+            socket.inject(#"{"type":"error","error":{"code":"ws://a.invalid/v1?x=private","message":"failed wss://u:p@b.invalid/realtime?signature=secret#frag"}}"#)
+            do {
+                _ = try await client.finish(waitTimeoutSeconds: 1)
+                throw TestFailure(description: "ignored ASR error")
+            } catch ASRError.serverError(let code, let message) {
+                try expect(code == "ws://a.invalid/v1" && message == "failed wss://b.invalid/realtime",
+                           "unsafe endpoint in ASR error")
             }
         }
 

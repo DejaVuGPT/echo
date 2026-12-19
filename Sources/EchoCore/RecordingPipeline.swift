@@ -20,20 +20,20 @@ public struct PipelineCompletion: Sendable {
     }
 }
 
-private enum PipelineFailure: LocalizedError {
+package enum PipelineFailure: LocalizedError {
     case alreadyRecording
     case polishDisabled
     case polishSkipped
     case asrFailed(String)
     case history(Error)
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         switch self {
         case .alreadyRecording: return "录音尚未结束"
         case .polishDisabled: return "未启用润色功能"
         case .polishSkipped: return "已跳过润色，未修改历史记录"
-        case .asrFailed(let reason): return "\(reason)，录音已留底，可在历史菜单中打开"
-        case .history(let error): return "历史写入失败，录音保留在录音目录：\(error.localizedDescription)"
+        case .asrFailed(let reason): return reason
+        case .history(let error): return "历史写入失败：\(error.localizedDescription)"
         }
     }
 }
@@ -120,6 +120,7 @@ public actor RecordingPipeline {
     private var droppedBytes = 0
     private var currentVocab: Vocab = Vocab()
     private var currentActiveApp: String?
+    private var switchedApp = false
     private var currentEntryID: String = ""
     private var startedAt: Date?
 
@@ -169,6 +170,7 @@ public actor RecordingPipeline {
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         self.currentVocab = vocab
         self.currentActiveApp = activeApp
+        switchedApp = false
         self.currentEntryID = UUID().uuidString
         self.startedAt = Date()
 
@@ -209,7 +211,17 @@ public actor RecordingPipeline {
     }
 
     public func updateActiveApp(_ activeApp: String?) {
-        self.currentActiveApp = activeApp
+        // An in-flight Accessibility lookup can finish after stop or ignore cancellation.
+        guard !switchedApp, audioFeed != nil else { return }
+        currentActiveApp = activeApp
+    }
+
+    package func updateActiveApp(startPID: pid_t?, targetPID: pid_t?, targetName: String?) {
+        guard startPID == nil || startPID != targetPID else { return }
+        switchedApp = true
+        currentActiveApp = targetPID == nil ? nil : PromptBuilder.formatActiveAppContext(
+            appName: targetName, windowTitle: nil
+        )
     }
 
     public func appendAudio(_ pcmChunk: Data) async {
@@ -353,13 +365,14 @@ public actor RecordingPipeline {
         if captureInterrupted || skipPolish || !config.llm.enabled {
             polished = PolishResult(text: raw, latencyMs: 0, skipped: true)
         } else {
-            let recentHistory = RecentHistoryContext.build(
-                rawTranscript: raw, activeApp: currentActiveApp,
+            // Matching display names alone cannot establish identity after a PID change.
+            let recentHistory = switchedApp ? nil : RecentHistoryContext.build(
+                rawTranscript: raw, activeApp: entry.activeApp,
                 entries: historyStore.recent(limit: 20), excludeEntryID: currentEntryID
             )
             let polish = polisherFactory(config.llm, currentVocab)
             do {
-                polished = try await polish(raw, currentActiveApp, recentHistory) { progress in
+                polished = try await polish(raw, entry.activeApp, recentHistory) { progress in
                     onStage?(.polishing(progress))
                 }
             } catch {

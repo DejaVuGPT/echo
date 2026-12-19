@@ -24,6 +24,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var polishingTask: Task<Void, Never>?
         var rawSaved = false
         var restoreFailed = false
+        var startPID: pid_t?
         var targetPID: pid_t?
 
         init(id: UUID, pipeline: RecordingPipeline) {
@@ -103,16 +104,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func ensureDefaultVocabFile() {
-        let url = config.resolvedVocabURL
-        if !FileManager.default.fileExists(atPath: url.path) {
-            let starter = """
-            # Echo 个人词表（每行一个词条，支持 错词 -> 正确词）
-            Echo
-            SwiftPM
-            DeepSeek
-            Qwen3-ASR
-            """
-            try? starter.data(using: .utf8)?.write(to: url, options: .atomic)
+        do {
+            try Vocab.ensureStarterFile(at: config.resolvedVocabURL)
+        } catch {
+            lastErrorText = "无法创建初始词表，请检查词表路径和权限"
         }
     }
 
@@ -258,6 +253,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let session = ActiveSession(id: id, pipeline: pipe)
         beginSession(session, state: .starting)
         let front = ActiveWindowContext.currentFrontApp()
+        session.startPID = front.pid
         let label = PromptBuilder.formatActiveAppContext(appName: front.name, windowTitle: nil)
 
         session.startTask = Task { @MainActor [weak self] in
@@ -334,7 +330,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let capture = session.captureSession else { return }
         let pipe = session.pipeline
         stopElapsedTimer()
-        session.targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let target = ActiveWindowContext.currentFrontApp()
+        session.targetPID = target.pid
+        session.contextTask?.cancel()
         let drained = capture.stop(drainTail: true)
         let captureInterrupted = interrupted || !drained
         session.captureSession = nil
@@ -350,6 +348,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let id = session.id
         session.polishingTask = Task { @MainActor [weak self] in
             await session.drainTask?.value
+            await pipe.updateActiveApp(startPID: session.startPID, targetPID: target.pid, targetName: target.name)
             guard let self, self.activeSession?.id == id, !Task.isCancelled else {
                 await pipe.cancel(keepingAudio: true)
                 return
@@ -378,8 +377,14 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.output(completion, targetPID: session.targetPID)
             } catch {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
-                self.lastErrorText = error.localizedDescription
-                self.overlay.showToast("转写失败：\(error.localizedDescription)", isError: true, duration: 3.5)
+                var message = error.localizedDescription
+                if case PipelineFailure.asrFailed = error {
+                    message += "，录音已留底，可在历史菜单中打开"
+                } else if case PipelineFailure.history = error {
+                    message += "，请在录音目录查找留底"
+                }
+                self.lastErrorText = message
+                self.overlay.showToast("转写失败：\(message)", isError: true, duration: 3.5)
             }
         }
     }
@@ -416,18 +421,18 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func copyText(_ text: String, message: String, warning: String? = nil) {
+    private func copyText(_ text: String, message: String, warning: String? = nil, source: ToastSource = .session) {
         guard ClipboardPaster.copyToClipboard(text) else {
-            showPasteFailure()
+            showPasteFailure(source: source)
             return
         }
-        overlay.showToast(message + (warning.map { "。\($0)" } ?? ""), isError: warning != nil, duration: 2.8)
+        overlay.showToast(message + (warning.map { "。\($0)" } ?? ""), isError: warning != nil, duration: 2.8, source: source)
     }
 
-    private func showPasteFailure() {
+    private func showPasteFailure(source: ToastSource = .session) {
         let message = "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
         lastErrorText = message
-        overlay.showToast(message, isError: true, duration: 3.5)
+        overlay.showToast(message, isError: true, duration: 3.5, source: source)
         updateStatusBarAppearance()
     }
 
@@ -505,6 +510,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let micItem = NSMenuItem(title: "麦克风：\(AudioCapture.currentInputDeviceName())", action: nil, keyEquivalent: "")
         micItem.isEnabled = false
         menu.addItem(micItem)
+
+        if let warning = config.llm.missingKeyWarning() {
+            let item = NSMenuItem(title: warning, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
 
         for err in [configError, hotkeyError, lastErrorText].compactMap({ $0 }) {
             let errItem = NSMenuItem(title: "最近提示：\(String(err.prefix(48)))", action: nil, keyEquivalent: "")
@@ -593,10 +604,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addHistoryMenu(to root: NSMenu) {
-        let allItems = historyStore.recent()
-        let menuLimit = 20
-        let items = Array(allItems.prefix(menuLimit))
-        let countLabel = allItems.count > menuLimit ? "\(items.count) / \(allItems.count)" : "\(items.count)"
+        let (items, totalCount) = historyStore.recentPage(limit: 20)
+        let countLabel = totalCount > items.count ? "\(items.count) / \(totalCount)" : "\(items.count)"
         let historyRoot = NSMenuItem(title: "最近记录（\(countLabel)）", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         if items.isEmpty {
@@ -604,8 +613,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             empty.isEnabled = false
             sub.addItem(empty)
         } else {
-            let fmt = DateFormatter()
-            fmt.dateFormat = "HH:mm"
+            let fmt = HistoryMenuTime()
             for entry in items {
                 let badge: String
                 switch entry.status {
@@ -661,12 +669,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func copyPreferredEntry(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? HistoryEntry else { return }
-        copyText(entry.preferredText, message: "已复制到剪贴板")
+        copyText(entry.preferredText, message: "已复制到剪贴板", source: .menu)
     }
 
     @objc private func copyRawEntry(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? HistoryEntry else { return }
-        copyText(entry.rawText, message: "已复制 ASR 原文")
+        copyText(entry.rawText, message: "已复制 ASR 原文", source: .menu)
     }
 
     @objc private func retryPolishEntry(_ sender: NSMenuItem) {
@@ -731,7 +739,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleMuteBackgroundAudio() {
         guard reloadConfig() else {
-            overlay.showToast("读取配置失败，未覆盖 config.json", isError: true, duration: 2.5)
+            overlay.showToast("读取配置失败，未覆盖 config.json", isError: true, duration: 2.5, source: .menu)
             return
         }
         config.muteBackgroundAudio.toggle()
@@ -749,7 +757,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try ConfigLoader.save(config)
         } catch {
-            overlay.showToast("保存静音设置失败：\(error.localizedDescription)", isError: true, duration: 2.5)
+            let message = "保存静音设置失败：\(error.localizedDescription)"
+            lastErrorText = message
+            overlay.showToast(message, isError: true, duration: 2.5, source: .menu)
         }
     }
 
@@ -761,7 +771,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try SMAppService.mainApp.register()
             }
         } catch {
-            overlay.showToast("开机自启设置失败（请将 Echo.app 放入 /Applications）", isError: true, duration: 3.0)
+            let message = "开机自启设置失败（请将 Echo.app 放入 /Applications）"
+            lastErrorText = message
+            overlay.showToast(message, isError: true, duration: 3.0, source: .menu)
         }
     }
 

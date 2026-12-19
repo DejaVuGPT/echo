@@ -24,7 +24,9 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 
 ### App 会话与采集顺序
 
-- 主线程按 `idle → starting → recording → polishing → idle` 管理录音。配置和 ASR Key 通过检查后即绑定本次 `ActiveSession` 的 UUID 和 Esc，再请求麦克风权限。异步恢复、界面回调和最终清理都校验 UUID。只有空闲时可在历史中重新润色，重试使用独立会话，不启动采集和 ASR。
+- 主线程按 `idle → starting → recording → polishing → idle` 管理录音。配置和 ASR Key 通过检查后即绑定本次 `ActiveSession` 的 UUID 和 Esc，再请求麦克风权限。异步恢复、界面回调和最终清理都校验 UUID。只有空闲且已启用润色时可在历史中重新润色，重试使用独立会话，不启动采集和 ASR。
+- 会话记录开始时的 `startPID` 和停录时的 `targetPID`。停录取消窗口查询，管线在收尾前复核 PID。PID 改变或任一不可用时，丢弃开始时的窗口标题，最多使用停录时可确认的应用名，禁用本次 `RecentHistoryContext`（包括两个进程显示名相同的情况）。迟到的辅助功能回调不能覆盖切换后的上下文；历史与 LLM 使用同一份停录快照。
+- `OverlayMode` 区分菜单和会话提示。显示声波或整理进度时，历史复制仍写剪贴板，菜单提示不改变浮窗模式或自动隐藏计时；当前会话的完成、取消及错误提示仍可显示。
 - 每次录音独占引擎与转换器。tap 在锁内转换、按序投递 3200 B 分片，锁外计算电平。停录在锁外移除 tap 并停引擎，锁内以 `.endOfStream` 排空尾帧并结束流。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
 - 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采，最多等待 2 秒让本地分片写入，再回写已写入部分的 WAV 头，不等待网络。静音仅恢复 Echo 改动的通道；失败通道再试一次，仍失败时保留状态并提示。
 
@@ -35,7 +37,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 
 ### CLI 与评测隔离
 
-- `doctor` 和 `history` 只读，缺失配置时使用内存默认值。未知选项返回用法错误。`history` 默认展示最新 20 条，加 `--all` 输出全部保留记录。回放先检查 ASR Key；`replay` 默认读取现有配置与词表，历史和录音使用独立临时目录，用完清理。`--no-history` 是兼容别名；只有显式 `--save-history` 才写入目标配置目录，两者互斥。管线默认使用所属 `HistoryStore` 的录音目录。
+- `doctor` 和 `history` 只读，缺失配置时使用内存默认值。未知选项返回用法错误。`history` 默认展示最新 20 条，加 `--all` 输出全部保留记录。回放先检查 ASR Key；`replay` 默认读取现有配置与词表，历史和录音使用独立临时目录，用完清理。`--no-history` 是兼容别名；只有显式 `--save-history` 才写入目标配置目录，两者互斥。管线默认使用所属 `HistoryStore` 的录音目录。`PipelineFailure.asrFailed` 仅携带已落盘的识别失败原因，App 补充历史菜单入口，CLI 默认隔离时不承诺留底，仅在 `--save-history` 确认保存后提示 `recordings/pending/`。启动失败、历史写入失败等不提示已保存。
 - `scripts/benchmark-samples.py` 每次执行 `swift build --product echo-cli`，按 SwiftPM 实际二进制路径回放。逐条解析样本和 ID 候选的真实路径，要求相对路径且解析后仍在样本根目录内。越界拒绝在 ffmpeg 与 CLI 之前完成，单列原因并计为 ASR 失败。每条样本独占临时 `ECHO_CONFIG_DIR`，仅在该目录内用 `--save-history` 获取结构化结果，不复用上一条历史。仅显式传入 `--config` 时提取允许的服务参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。ASR 使用 `DASHSCOPE_API_KEY`；LLM 按标准 HTTPS 主机精确匹配 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com`，分别读取 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。其他端点须显式指定 `--llm-api-key-env ENV_NAME`，否则在构建和回放前拒绝。
 - 根据样本历史与 CLI 退出码统计。空转写单列，识别告警计入 ASR 失败；`polish_failed` 且 CLI 成功返回表示回退原文，不计为成功。默认任一非成功样本令评测返回 1，`--allow-failures` 可覆盖。报告默认写至 `/tmp/echo-benchmark-report.md`（`0600`）。
 
@@ -55,13 +57,16 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 - `WAVWriter` 以 `0600` 独占创建文件，逐片写入，仅计入写入成功的字节。停录时同步回写头部、刷盘并关闭，报告最早的写入或关闭错误。历史用可选的 `audioWarning` 单独保留此错误，重试润色不会清除；旧版 `raw_saved` 中不同于识别告警的错误按录音告警保护。常规读取拒绝截断、奇数字节 PCM 及未回写的占位头；仅显式调用 `readPCM16AllowingUnfinalizedHeader(from:)` 才会从 Echo 的零长度占位头后恢复完整样本。
 - 管线先写本地 WAV，再将音频交给独立发送任务。发送缓冲最多容纳 100 个分片，溢出只影响转写，丢弃字节数计入告警。停录先关闭 WAV，再等待发送任务和 ASR 收尾。
 - 无法解析、缺少事件类型或关键转写字段错误的报文记为协议异常，保留已有临时文本，未知扩展事件忽略。空白 `completed` 将已有 partial 和 stash 收入句段。仅在采集正常、收到 `session.finished`、无协议或传输错误、无丢片、WAV 正常关闭且转写为空时，按无语音删除 WAV。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
-- App 只持有一个 `HistoryStore`。写入时在进程内锁和兄弟文件 `entries.jsonl.lock`（`0600`）的独占 `flock` 内重读磁盘、按 ID 合并，以同目录私有临时文件同步后原子替换历史。锁覆盖录音移动和清理，不跨网络请求。失败不发布内存快照、不执行配额清理。
+- App 只持有一个 `HistoryStore`。`transactionLock` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
+- `snapshotLock` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
 - 所有新 WAV 先写入 `recordings/pending/`（`0700`）。在途、异常退出、未写入历史、`raw_saved` / `asr_failed` / `polish_failed` 或存在 `asrWarning` / `audioWarning` 的录音留在此处，即使历史条目被挤出也不清理。仅 `completed` 且无告警时，以不覆盖已有文件的原子重命名将 WAV 移到顶层，更新路径后提交历史。落盘失败时反向移动；若在两次重命名之间退出，下次写入先据 `pending/.promoting` 和磁盘记录恢复，再清理。只对顶层普通 WAV 执行配额（默认 1000 条）。
 - 自动跳过润色时，记录可为 `completed`，但 `polishedText` 和 `polishLatencyMs` 留空，`preferredText` 返回原文。关闭 LLM 时禁用手动重试；启用时手动重试忽略 `minCharsToPolish`。取消或跳过重试不写历史、不提示成功。重试失败时保留已有成功稿；无成功稿且确实失败才标记 `polish_failed`。在锁内对照重试的原始快照，迟到的重试不能覆盖另一进程或会话已保存的新成功稿。
 
-## 3. 双层个人词表规范（`~/.config/echo/vocab.txt`）
+## 3. 配置与双层个人词表规范（`~/.config/echo/vocab.txt`）
 
-默认词表随 `ECHO_CONFIG_DIR` 切换，兼容空 `vocabPath` 和旧默认值 `~/.config/echo/vocab.txt`，其他显式路径保留。加载默认配置时将配置、历史、录音目录权限设为 `0700`；加载自定义配置文件只确保其父目录存在。配置原子写入后校验权限为 `0600`。
+`EchoConfig`、`ASRConfig`、`LLMConfig` 和 `HotkeyConfig` 逐字段解码，缺省或 `null` 回退到默认值，类型错误仍报错。只填 `asr.apiKey` 不会关闭润色；启用润色但配置和环境变量均未提供可用 LLM Key 时，菜单顶部提示填写 Key 或设置 `llm.enabled=false`，避免润色持续失败导致 `pending/` 堆积。
+
+默认词表随 `ECHO_CONFIG_DIR` 切换，兼容空 `vocabPath` 和旧默认值 `~/.config/echo/vocab.txt`，其他显式路径保留。加载默认配置时将配置、历史、录音目录权限设为 `0700`；加载自定义配置文件只确保其父目录存在。配置原子写入后校验权限为 `0600`。App 通过 `Vocab.ensureStarterFile` 以 `O_EXCL | O_NOFOLLOW` 独占创建初始词表，写入前设为 `0600`，不覆盖已有文件。
 
 采用极简纯文本格式，兼容纯词条与 `错词 -> 正确词`（支持 `->`、`=>`、`→`）映射，空行与 `#` 开头忽略：
 
@@ -77,7 +82,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 - 只有实际分为多段时，才在各段 `userPrompt` 中提示保留已有编号，编号不明时优先用无序要点，不重新从 1 编号。任一端为弱标点或硬切时，另提示保留边界信息，不把程序切分的半句当口误删除。后续段携带前段末尾最多 130 字的只读上下文；`systemPrompt` 不随分段变化。
 - 并发结果按原索引合并。段落或句末切点（`naturalParagraph` / `sentence`）默认用空行分隔；前段末行和后段首行都是列表项时只换行一次。弱标点或硬切（`continuation` / `hardSlice`）直接衔接；若后段以 ASCII 字母或数字开头，且前段以 ASCII 字母、数字或 `,`、`;`、`.` 结尾，则补一个空格。
 
-进度回调串行派发，去除包裹标签后已生成字数不回退。收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次润色失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor` 与 ASR/LLM 无效端点错误统一去除 URL 用户名、密码、查询参数及片段，无法解析时只显示「无效地址」。HTTP 错误优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，移除凭据并限制摘要为 120 字；不回显长篇非结构化正文。
+进度回调串行派发，去除包裹标签后已生成字数不回退。收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次润色失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor`、ASR/LLM 无效端点以及上游错误正文中的 `http://`、`https://`、`ws://`、`wss://` 地址统一通过 `ErrorSanitizer.endpointSummary` 去除用户名、密码、查询参数及片段。无法解析时只显示「无效地址」。端点摘要只做凭据脱敏，不递归扫描 URL。HTTP 错误优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，移除凭据并限制摘要为 120 字；不回显长篇非结构化正文。
 
 固定在 `PromptBuilder.systemPrompt`：
 - 仅做去口癖/卡顿重复/离麦杂音、合并中途改口与文末回指补充、还原口语路径与文件名（`slash` -> `/`、`点` -> `.`）、保留自然夹用的英文技术短语、规范阿拉伯数字与常用单位、按主题自然分段并在列举要点或逐条反馈时输出清晰编号列表。
@@ -93,13 +98,15 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 
 - 权限固化：CommandLineTools 环境下 `scripts/build-app.sh` 默认使用 ad-hoc 签名（`-`）。频繁重装升级时，建议在钥匙串创建本地自签名代码签名证书（如 `Echo Dev`）并通过 `ECHO_SIGN_IDENTITY="Echo Dev"` 固定签名，避免每次重编后 macOS 要求重新勾选「麦克风」与「辅助功能」权限。
 - 版本注入：打包版本号默认自动读取最近 Git tag（缺省回退 `1.0.0`），将提交数写入 `CFBundleVersion`，并将 `git describe --tags --always --dirty` 写入 `Info.plist` 的 `EchoBuildVersion` 供菜单栏底部展示，可通过 `ECHO_VERSION` 手动覆盖。
-- 留底与展示解耦：历史与顶层普通录音默认配额均为 1000 条，菜单栏下拉仅渲染最新 20 条（总数超过 20 时显示 `最近记录（20 / 总数）`），避免下拉列表过长。
-- 本地构建与多机同步：`scripts/build-app.sh` 仅生成当前工作区的 `build/Echo.app`；`scripts/install.sh` 负责单测、打包、覆盖安装到 `/Applications/Echo.app` 并重启；多台 Mac 间可通过 `scripts/sync-config.sh <source-ssh-host>` 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前须取得明确授权。
+- 留底与展示解耦：历史与顶层普通录音默认配额均为 1000 条，菜单栏下拉仅渲染最新 20 条（总数超过 20 时显示 `最近记录（20 / 总数）`）。当天记录显示 `HH:mm`，跨天显示 `MM-dd HH:mm`，按 `Calendar.current.isDateInToday` 判断。
+- `scripts/build-app.sh` 仅生成当前工作区的 `build/Echo.app`。`scripts/install.sh` 默认测试、打包并安装到 `/Applications/Echo.app`，保留 `--skip-tests`、`--no-launch` 和 `--dest <目录>`。先在目标目录中创建私有临时目录，用 `ditto` 复制并验证签名。按应用包路径匹配正在运行的实例，通过 `NSRunningApplication.terminate()` 请求正常退出，让 App 完成退出清理。最多等约 8 秒，超时或发现目标实例重新启动则中止，不强杀。
+- 安装使用同卷 `renamex_np`：已有包时以 `RENAME_SWAP` 同时交换新旧包，首次安装以 `RENAME_EXCL` 防止覆盖。交换失败时旧包仍在原位，不降级为先删后拷；退出时清理临时目录。签名与替换成功后才按选项启动应用。
+- 多台 Mac 间可通过 `scripts/sync-config.sh <source-ssh-host>` 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前须取得明确授权。
 
 ## 6. 离线门禁与 CI
 
-- 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`./scripts/build-app.sh`。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
+- 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`bash -n scripts/install.sh`、`./scripts/build-app.sh`、`git diff --check`。安装脚本只检查语法，不执行安装。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
 - 覆盖率脚本用 SwiftPM 的 `.build/coverage` 独立插桩，动态查询二进制路径。每次执行创建独立临时配置和 profile，退出时清理；Swift 测试失败即返回原退出码。加 `--html` 可在 `.build/coverage/html/index.html` 查看逐行结果。
 - 仅统计 `Sources/EchoCore/*.swift`。每个文件必须出现在 LLVM 导出中，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
-- 离线测试通过替身验证服务协议和失败处理，不等于已验证真实 URLSession 传输、系统热键、麦克风或跨应用粘贴。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
-- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行同一组交付命令。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 15 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
+- 离线测试通过替身验证服务协议和失败处理，CLI 收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。应用菜单与浮窗的判断逻辑在 EchoCore 测试，不等于已验证真实 URLSession 传输、系统热键、麦克风或跨应用粘贴。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
+- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 15 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
