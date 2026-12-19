@@ -47,6 +47,19 @@ class CLITests(unittest.TestCase):
         self.assertTrue((self.config_dir / "recordings/pending").is_dir())
         self.assertFalse(list(self.config_dir.rglob("*.wav")))
 
+    def test_doctor_redacts_path_credentials(self):
+        self.config["llm"]["apiKey"] = "llm-offline-value"
+        for path in ("sk-secret123456", "llm-offline-value"):
+            with self.subTest(path=path):
+                self.config["asr"]["endpoint"] = "wss://asr.invalid/proxy/offline-fixture/v1"
+                self.config["llm"]["baseUrl"] = f"https://llm.invalid/proxy/{path}/v1"
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("wss://asr.invalid", result.stdout)
+                self.assertIn("https://llm.invalid", result.stdout)
+                for secret in ("offline-fixture", path):
+                    self.assertNotIn(secret, result.stdout + result.stderr)
+
     def test_doctor_never_prints_url_credentials(self):
         self.config["asr"]["endpoint"] = "wss://user:pass@asr.invalid:444/path?api_key=xxx&token=yyy#frag"
         self.config["llm"]["baseUrl"] = "https://llm.invalid/v1?private=xyz#frag"

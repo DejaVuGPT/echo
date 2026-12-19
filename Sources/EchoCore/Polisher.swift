@@ -685,7 +685,7 @@ public final class OpenAICompatiblePolisher: Sendable {
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil else {
-            throw PolishError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.baseUrl))
+            throw PolishError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.baseUrl, apiKey: apiKey))
         }
 
         let chunks = TranscriptChunker.split(

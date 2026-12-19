@@ -315,6 +315,44 @@ extension TestRunner {
             try f.verifyAudio(saved)
         }
 
+        for fails in [false, true] {
+            await runTest(fails ? "evictedFirstPolishFailure" : "evictedFirstPolishSuccess") {
+                var f = try RecordingFixture(root, keep: 0)
+                f.config.historyLimit = 1
+                f.config.keepAudioRecordings = 0
+                f.store.updateRetention(limit: 1, keepRecordings: 0)
+                let entered = Signal()
+                let release = Signal()
+                let pipe = f.pipeline(asr: TestASR(text: "第一条")) { _, _, _, _ in
+                    await entered.signal()
+                    await release.wait()
+                    if fails { throw URLError(.timedOut) }
+                    return PolishResult(text: "迟到的第一稿", latencyMs: 3)
+                }
+                try await f.record(pipe)
+                let first = Task {
+                    defer { Task { await entered.signal() } }
+                    return try await pipe.finishAndPolish()
+                }
+                await entered.wait()
+                defer { Task { await release.signal() } }
+                let draft = try f.diskEntry()
+                try expect(draft.status == .rawSaved && draft.rawText == "第一条", "first draft not saved")
+                let pending = f.pending.appendingPathComponent(draft.id + ".wav")
+                // A second store commits another recording with limit 1 and zero audio quota.
+                try await f.completeAfterRestart(protecting: pending, expected: f.pcm)
+                let newer = try f.diskEntry()
+                let before = try Data(contentsOf: f.file)
+                try expect(newer.id != draft.id && newer.status == .completed, "second recording did not evict first")
+                await release.signal()
+                let error = try await expectedFailure { try await first.value }
+                try expect(error.localizedDescription.contains("历史写入失败"), "missing conditional update error")
+                try expect(try Data(contentsOf: f.file) == before && f.store.recent() == [newer],
+                           "late first polish displaced newer history")
+                try f.verifyAudio(draft)
+            }
+        }
+
         await runTest("pipelinePolishFailureFallbackAndRethrow") {
             for fallback in [true, false] {
                 var f = try RecordingFixture(root)

@@ -64,13 +64,13 @@ enum ClipboardPaster {
         pendingRestore = nil
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
-        let cleared = pb.clearContents()
         // Snapshot providers may have blocked for a long time. Check after snapshot and again
         // after the write. An ordinary copy invalidates any outstanding transient restore.
         let outcome = PasteGuard.commit(
             expectedPID: expectedPID,
             frontmostPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
             write: {
+                let cleared = pb.clearContents()
                 guard pb.writeObjects([transientItem]) else {
                     if pb.changeCount == cleared { restore(original, to: pb) }
                     return false

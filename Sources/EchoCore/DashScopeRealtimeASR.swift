@@ -356,7 +356,7 @@ public actor DashScopeRealtimeASR {
         guard let url = URL(string: config.endpoint, encodingInvalidCharacters: false),
               ["ws", "wss"].contains(url.scheme?.lowercased() ?? ""),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
-            throw ASRError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.endpoint))
+            throw ASRError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.endpoint, apiKey: key))
         }
 
         accumulator = TranscriptAccumulator()

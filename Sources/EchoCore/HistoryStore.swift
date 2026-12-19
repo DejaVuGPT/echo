@@ -161,7 +161,7 @@ public final class HistoryStore: @unchecked Sendable {
             let base = original ?? entries.first(where: { $0.id == entry.id })
             let stale = base?.matchesSnapshot(current) != true
             let writesSuccess = entry.status == .completed && entry.hasPolishedText
-            // A retry must compare against its input, not a cache refreshed by another retry.
+            // Compare against the input snapshot, even if a concurrent writer refreshed our cache.
             // A successful result may supersede a failure, but never a newer successful result.
             if (current.hasPolishedText && !writesSuccess) || (stale && (current.hasPolishedText || !writesSuccess)) {
                 entries = disk
@@ -169,7 +169,8 @@ public final class HistoryStore: @unchecked Sendable {
             }
             disk.remove(at: index)
         } else if original != nil {
-            // A retained-history limit may have evicted the retry's input while the LLM was running.
+            // First polish and retries are updates only. Do not promote audio for an evicted draft.
+            entries = disk
             throw CocoaError(.fileNoSuchFile)
         }
 
@@ -177,7 +178,7 @@ public final class HistoryStore: @unchecked Sendable {
         do {
             disk.insert(entry, at: min(index ?? 0, limit - 1))
             let next = Array(disk.prefix(limit))
-            try saveToDiskLocked(next, isRetry: original != nil)
+            try saveToDiskLocked(next, isConditionalUpdate: original != nil)
             entries = next
         } catch {
             if let pending, let path = entry.audioPath {
@@ -246,7 +247,7 @@ public final class HistoryStore: @unchecked Sendable {
         }.sorted { $0.createdAt > $1.createdAt }
     }
 
-    private func saveToDiskLocked(_ next: [HistoryEntry], isRetry: Bool) throws {
+    private func saveToDiskLocked(_ next: [HistoryEntry], isConditionalUpdate: Bool) throws {
         var data = Data()
         for entry in next {
             data.append(try encoder.encode(entry))
@@ -263,7 +264,7 @@ public final class HistoryStore: @unchecked Sendable {
         try handle.write(contentsOf: data)
         try handle.synchronize()
         try handle.close()
-        if isRetry { try Task.checkCancellation() }
+        if isConditionalUpdate { try Task.checkCancellation() }
         guard rename(temp.path, fileURL.path) == 0 else { throw posixError() }
     }
 

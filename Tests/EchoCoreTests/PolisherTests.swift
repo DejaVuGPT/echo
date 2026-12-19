@@ -398,7 +398,9 @@ extension TestRunner {
             for config in [
                 LLMConfig(apiKeyEnv: missing),
                 LLMConfig(baseUrl: "relative/path", apiKey: "fixture"),
-                LLMConfig(baseUrl: "file:///tmp", apiKey: "fixture")
+                LLMConfig(baseUrl: "file:///tmp", apiKey: "fixture"),
+                LLMConfig(baseUrl: "https://example.invalid/proxy/sk-secret123456/v1?x=y", apiKey: "fixture"),
+                LLMConfig(baseUrl: "https://example.invalid/proxy/fixture/v1?x=y", apiKey: "fixture")
             ] {
                 do {
                     _ = try await OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
@@ -409,7 +411,12 @@ extension TestRunner {
                     case .missingAPIKey(let env):
                         try expect(env == missing && error.localizedDescription.contains(missing), "missing key hint")
                     case .invalidEndpoint(let endpoint):
-                        try expect(endpoint == ErrorSanitizer.endpointSummary(config.baseUrl) && error.localizedDescription.contains("无效"), "endpoint hint")
+                        try expect(endpoint == ErrorSanitizer.endpointSummary(config.baseUrl, apiKey: config.apiKey)
+                                   && error.localizedDescription.contains("无效"), "endpoint hint")
+                        for secret in ["sk-secret123456", "fixture"] {
+                            try expect(!endpoint.contains(secret) && !error.localizedDescription.contains(secret),
+                                       "LLM path credential exposed")
+                        }
                     default: throw TestFailure(description: "unexpected config error")
                     }
                 }

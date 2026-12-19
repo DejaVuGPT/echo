@@ -524,7 +524,8 @@ extension TestRunner {
             for config in [
                 ASRConfig(apiKeyEnv: "ECHO_OFFLINE_TEST_UNSET_\(UUID())"),
                 ASRConfig(endpoint: "not-a-websocket", apiKey: "fixture"),
-                ASRConfig(endpoint: "https://invalid.example", apiKey: "fixture")
+                ASRConfig(endpoint: "https://invalid.example", apiKey: "fixture"),
+                ASRConfig(endpoint: "https://invalid.example/proxy/fixture/v1", apiKey: "fixture")
             ] {
                 do {
                     try await plan.client(config: config).start()
@@ -533,7 +534,10 @@ extension TestRunner {
                     try expect(!error.localizedDescription.isEmpty, "empty configuration diagnostic")
                     switch error {
                     case .missingAPIKey(let key): try expect(key == config.apiKeyEnv, "missing environment hint")
-                    case .invalidEndpoint(let endpoint): try expect(endpoint == ErrorSanitizer.endpointSummary(config.endpoint), "unsafe endpoint")
+                    case .invalidEndpoint(let endpoint):
+                        try expect(endpoint == ErrorSanitizer.endpointSummary(config.endpoint, apiKey: config.apiKey)
+                                   && !endpoint.contains("fixture") && !error.localizedDescription.contains("fixture"),
+                                   "unsafe ASR path")
                     default: throw TestFailure(description: "unexpected config error")
                     }
                 }

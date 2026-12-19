@@ -2,7 +2,7 @@ import Foundation
 
 /// Reduce upstream errors before they can reach a log, menu, or history entry.
 package enum ErrorSanitizer {
-    package static func endpointSummary(_ rawURL: String) -> String {
+    package static func endpointSummary(_ rawURL: String, apiKey: String = "") -> String {
         guard var parts = URLComponents(string: rawURL, encodingInvalidCharacters: false),
               parts.scheme != nil, let host = parts.host, !host.isEmpty, parts.url != nil else {
             return "无效地址"
@@ -11,7 +11,13 @@ package enum ErrorSanitizer {
         parts.password = nil
         parts.query = nil
         parts.fragment = nil
-        return parts.string ?? "无效地址"
+        // Inspect decoded path separators and whitespace too (e.g. Bearer%20…).
+        guard let path = parts.percentEncodedPath.removingPercentEncoding else { return "无效地址" }
+        let credential = #"(?i)sk-|/(?:bearer|(?:api[ _-]?)?key|(?:access[ _-]?)?token|authorization|password)[/\s:=_-]"#
+        if (!apiKey.isEmpty && path.contains(apiKey)) || path.range(of: credential, options: .regularExpression) != nil {
+            parts.path = "/***"
+        }
+        return redact(parts.string ?? "无效地址", apiKey: apiKey)
     }
 
     private static let fallback = "上游服务未提供可显示的错误摘要"

@@ -241,8 +241,9 @@ public actor RecordingPipeline {
     }
 
     @discardableResult
-    private func persist(_ entry: HistoryEntry) throws -> HistoryEntry {
-        do { return try historyStore.commit(entry) }
+    private func persist(_ entry: HistoryEntry, replacing original: HistoryEntry? = nil) throws -> HistoryEntry {
+        do { return try historyStore.commit(entry, replacing: original) }
+        catch is CancellationError { throw CancellationError() }
         catch { throw PipelineFailure.history(error) }
     }
 
@@ -335,8 +336,8 @@ public actor RecordingPipeline {
             entry.asrWarning = "\(reason)，转写可能不完整，已保留录音"
         }
         entry.errorMessage = closeFailure?.localizedDescription ?? entry.asrWarning
-        try persist(entry)
-        onStage?(.rawSaved(entry: entry))
+        let rawSavedEntry = try persist(entry)
+        onStage?(.rawSaved(entry: rawSavedEntry))
         if let closeFailure { throw closeFailure }
         try Task.checkCancellation()
 
@@ -357,9 +358,9 @@ public actor RecordingPipeline {
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
                 entry.status = .polishFailed
                 entry.errorMessage = error.localizedDescription
-                try persist(entry)
+                entry = try persist(entry, replacing: rawSavedEntry)
                 guard config.fallbackToRawOnPolishError else { throw error }
-                return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: true)
+                return PipelineCompletion(entry: entry, textToOutput: entry.preferredText, usedRawFallback: !entry.hasPolishedText)
             }
         }
 
@@ -367,7 +368,7 @@ public actor RecordingPipeline {
         entry.polishedText = polished.text
         entry.polishLatencyMs = polished.skipped ? nil : polished.latencyMs
         entry.status = .completed
-        entry = try persist(entry)
+        entry = try persist(entry, replacing: rawSavedEntry)
         return PipelineCompletion(
             entry: entry, textToOutput: entry.preferredText, usedRawFallback: false, chunkCount: polished.chunkCount
         )

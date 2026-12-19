@@ -104,6 +104,10 @@ extension TestRunner {
             for (url, expected) in [
                 ("wss://user:pass@example.invalid:8443/asr?api_key=xxx&token=yyy#frag", "wss://example.invalid:8443/asr"),
                 ("https://example.invalid/v1?arbitrary=private#frag", "https://example.invalid/v1"),
+                ("https://example.invalid/proxy/sk-secret123456/v1", "https://example.invalid/***"),
+                ("https://example.invalid/proxy/Bearer%20private/v1", "https://example.invalid/***"),
+                ("https://example.invalid/token/private/v1", "https://example.invalid/***"),
+                ("https://example.invalid/key=private/v1", "https://example.invalid/***"),
                 ("not a URL?token=private", "无效地址"),
                 ("https:///missing-host?key=secret", "无效地址")
             ] {
