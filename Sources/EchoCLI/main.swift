@@ -151,11 +151,12 @@ struct EchoCLI {
 
         print("\n=== ASR 原文（收尾等待 \(completion.entry.asrLatencyMs ?? 0) ms） ===")
         print(completion.entry.rawText)
+        if let warning = completion.entry.asrWarning { print("识别告警：\(warning)") }
         if !noPolish {
             let chunkInfo = completion.chunkCount > 1 ? "，\(completion.chunkCount) 段并发" : ""
             print("\n=== 润色结果（耗时 \(completion.entry.polishLatencyMs ?? 0) ms\(chunkInfo)\(completion.usedRawFallback ? "，润色失败已回退原文" : "")） ===")
             print(completion.textToOutput)
-            if let err = completion.entry.errorMessage {
+            if completion.usedRawFallback, let err = completion.entry.errorMessage {
                 print("润色告警：\(err)")
             }
         }

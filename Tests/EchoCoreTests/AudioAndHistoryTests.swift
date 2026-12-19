@@ -14,7 +14,10 @@ extension TestRunner {
             let writer = try WAVWriter(url: wavURL)
             writer.append(pcm.prefix(1600))
             writer.append(pcm.dropFirst(1600))
-            writer.close()
+            try writer.close()
+            try writer.close()
+            let mode = try FileManager.default.attributesOfItem(atPath: wavURL.path)[.posixPermissions] as? Int
+            try expect(mode == 0o600, "WAV must be private")
 
             let readBack = try AudioFormat.readPCM16(from: wavURL)
             try expect(readBack == pcm, "WAV roundtrip PCM mismatch")
@@ -51,20 +54,152 @@ extension TestRunner {
 
             let store = HistoryStore(fileURL: histFile, recordingsDir: recDir, limit: 2, keepRecordings: 1)
             let e1 = HistoryEntry(id: "1", rawText: "原文1", status: .rawSaved)
-            store.upsert(e1)
+            try store.upsert(e1)
             var e1Updated = e1
             e1Updated.polishedText = "整理1"
             e1Updated.status = .completed
-            store.upsert(e1Updated)
+            try store.upsert(e1Updated)
 
-            store.upsert(HistoryEntry(id: "2", rawText: "原文2", polishedText: "整理2", status: .completed))
-            store.upsert(HistoryEntry(id: "3", rawText: "原文3", polishedText: "整理3", status: .completed))
+            try store.upsert(HistoryEntry(id: "2", rawText: "原文2", polishedText: "整理2", status: .completed))
+            try store.upsert(HistoryEntry(id: "3", rawText: "原文3", polishedText: "整理3", status: .completed))
 
             let reloaded = HistoryStore(fileURL: histFile, recordingsDir: recDir, limit: 2, keepRecordings: 1)
             try expect(reloaded.recent().count == 2, "expected 2 entries")
             try expect(reloaded.recent().first?.id == "3", "expected newest entry first")
             try expect(FileManager.default.fileExists(atPath: wav2.path), "newest wav should remain")
             try expect(!FileManager.default.fileExists(atPath: wav1.path), "oldest wav should be pruned")
+        }
+
+        await runTest("wavCreationAndIOFailures") {
+            let url = root.appendingPathComponent("existing.wav")
+            let original = Data(repeating: 1, count: 44)
+            try original.write(to: url)
+            do {
+                _ = try WAVWriter(url: url)
+                throw TestFailure(description: "overwrote an existing file")
+            } catch AudioError.ioFailed {}
+            try expect(try Data(contentsOf: url) == original, "existing recording was modified")
+
+            // Read-only descriptors fail deterministically even when the test runs as an admin.
+            let writer = WAVWriter(url: url, handle: try FileHandle(forReadingFrom: url))
+            writer.append(Data([1, 2]))
+            try expect(writer.durationSeconds == 0, "failed write counted toward duration")
+            for _ in 0..<2 {
+                do {
+                    try writer.close()
+                    throw TestFailure(description: "previous write failure was lost")
+                } catch AudioError.ioFailed(let reason) {
+                    try expect(reason.contains("追加"), "expected the first I/O failure")
+                }
+            }
+            let cannotFinalize = WAVWriter(url: url, handle: try FileHandle(forReadingFrom: url))
+            do {
+                try cannotFinalize.close()
+                throw TestFailure(description: "header rewrite failure was ignored")
+            } catch AudioError.ioFailed(let reason) {
+                try expect(reason.contains("回写"), "missing finalization error")
+            }
+        }
+
+        await runTest("pcmAndWAVValidation") {
+            let pcm = Data([1, 2, 3, 4])
+            let raw = root.appendingPathComponent("sample.pcm")
+            let wav = root.appendingPathComponent("invalid.wav")
+            try pcm.write(to: raw)
+            try expect(try AudioFormat.readPCM16(from: raw) == pcm, "PCM bytes changed")
+            let otherRate = AudioFormat.makeWAVHeader(dataByteCount: 4, sampleRate: 44_100)
+            try (otherRate + pcm).write(to: wav)
+            do {
+                _ = try AudioFormat.readPCM16(from: wav)
+                throw TestFailure(description: "accepted 44.1 kHz")
+            } catch AudioError.unsupportedFormat {}
+
+            var badChunk = AudioFormat.makeWAVHeader(dataByteCount: 4) + pcm
+            badChunk[40] = 8
+            for (url, data) in [
+                (raw, Data([1])),
+                (wav, AudioFormat.makeWAVHeader(dataByteCount: 8) + pcm),
+                (wav, badChunk),
+                (wav, AudioFormat.makeWAVHeader(dataByteCount: 3) + Data([1, 2, 3])),
+                (wav, AudioFormat.makeWAVHeader(dataByteCount: 0) + pcm)
+            ] {
+                try data.write(to: url)
+                do {
+                    _ = try AudioFormat.readPCM16(from: url)
+                    throw TestFailure(description: "accepted corrupt or unfinalized audio")
+                } catch AudioError.corruptedWAV {}
+            }
+            try expect(try AudioFormat.readPCM16AllowingUnfinalizedHeader(from: wav) == pcm, "lost recoverable PCM")
+            try (AudioFormat.makeWAVHeader(dataByteCount: 6) + pcm).write(to: wav)
+            do {
+                _ = try AudioFormat.readPCM16AllowingUnfinalizedHeader(from: wav)
+                throw TestFailure(description: "recovery accepted a truncated finalized WAV")
+            } catch AudioError.corruptedWAV {}
+        }
+
+        await runTest("historyDiskRoundTripAndDamagedLines") {
+            let file = root.appendingPathComponent("history-test/entries.jsonl")
+            let recordings = root.appendingPathComponent("history-test/wav")
+            let store = HistoryStore(fileURL: file, recordingsDir: recordings)
+            let entry = HistoryEntry(rawText: "原文", polishedText: "第一行\n第二行", status: .completed)
+            try expect(entry.preferredText == "第一行\n第二行" && entry.preview == "第一行 第二行", "wrong preview")
+            let raw = String(repeating: "字", count: 37)
+            let unpolished = HistoryEntry(rawText: raw, polishedText: "  ")
+            try expect(unpolished.preferredText == raw && unpolished.preview == String(raw.prefix(36)) + "…", "raw fallback")
+            try store.upsert(entry)
+            let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+            try expect(mode == 0o600, "history must be private")
+            let bytes = try Data(contentsOf: file)
+            try (Data([0xff, 0x0A]) + bytes + Data("{broken}\n".utf8)).write(to: file)
+            let reopened = HistoryStore(fileURL: file, recordingsDir: recordings)
+            try expect(reopened.recent().map(\.id) == [entry.id], "damaged lines hid valid history")
+        }
+
+        await runTest("historyFailureRollsBackWithoutPruning") {
+            let dir = root.appendingPathComponent("failed-history")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let wav = dir.appendingPathComponent("only.wav")
+            try Data([1, 2]).write(to: wav)
+            let store = HistoryStore(fileURL: file, recordingsDir: dir, keepRecordings: 0)
+            do {
+                try store.upsert(HistoryEntry(durationSeconds: .nan, rawText: "bad"))
+                throw TestFailure(description: "encoding error ignored")
+            } catch is EncodingError {}
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+            do {
+                try store.upsert(HistoryEntry(rawText: "cannot save"))
+                throw TestFailure(description: "write error ignored")
+            } catch is CocoaError {}
+            try expect(store.recent().isEmpty, "failed write changed memory")
+            try expect(FileManager.default.fileExists(atPath: wav.path), "pruned after failed save")
+        }
+
+        await runTest("historyRetentionProtectsActiveAndRecoveryFiles") {
+            let dir = root.appendingPathComponent("protected")
+            let fm = FileManager.default
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("entries.jsonl")
+            let store = HistoryStore(fileURL: file, recordingsDir: dir)
+            store.updateRetention(limit: 5, keepRecordings: 0)
+            let active = dir.appendingPathComponent("active.wav")
+            store.registerActiveAudioPath(active.path)
+            try Data([1, 2]).write(to: active)
+            for status in [HistoryStatus.rawSaved, .asrFailed, .polishFailed, .completed] {
+                let url = dir.appendingPathComponent(status.rawValue + ".wav")
+                try Data([1, 2]).write(to: url)
+                try store.upsert(HistoryEntry(rawText: "draft", audioPath: url.path, status: status))
+            }
+            for entry in store.recent() {
+                try expect(fm.fileExists(atPath: entry.audioPath ?? "") == (entry.status != .completed), "bad retention")
+            }
+            try expect(fm.fileExists(atPath: active.path), "removed in-flight recording")
+            store.unregisterActiveAudioPath(active.path)
+            store.updateRetention(limit: 2, keepRecordings: 0)
+            try store.upsert(HistoryEntry(rawText: "next"))
+            try expect(!fm.fileExists(atPath: active.path), "unregistered file still protected")
+            let reopened = HistoryStore(fileURL: file, recordingsDir: dir)
+            try expect(reopened.recent().count == 2, "retention change not persisted")
         }
 
         await runTest("audioDBFSLevelContrast") {

@@ -11,7 +11,9 @@
 - `~/.config/echo/config.json`（权限 `0600`）：ASR 与 LLM 端点、API Key、热键及留底策略
 - `~/.config/echo/vocab.txt`：个人词表，支持纯词条与 `错词 -> 正确词` 映射，自动双向注入 ASR 与润色 Prompt
 - `~/.config/echo/history/entries.jsonl`：最近 20 条转写记录（含 ASR 原文与整理稿）
-- `~/.config/echo/recordings/`：最近 5 条临时录音 WAV 留底，防止网络异常丢稿
+- `~/.config/echo/recordings/`：默认保留最近 5 条普通录音（WAV，权限 `0600`）。在途录音和历史中待恢复、转写可能不完整的录音不计入这个上限。
+
+只有服务端确认识别结束、传输正常且没有语音内容时，Echo 才会将录音视为静音并删除。若识别异常且没有转写，打开「最近记录」中的「[识别失败]」条目，在访达中显示录音文件。若历史写入失败，直接从录音目录查找 WAV。
 
 设置 `ECHO_CONFIG_DIR` 可将配置、历史、录音和默认词表移到专用目录。`vocabPath` 留空或沿用旧默认值 `~/.config/echo/vocab.txt` 时跟随该目录，其他路径按配置读取。
 

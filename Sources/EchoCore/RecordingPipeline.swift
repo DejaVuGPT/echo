@@ -2,6 +2,7 @@ import Foundation
 
 public enum PipelineStage: Sendable, Equatable {
     case finalizingASR(liveChars: Int)
+    case rawSaved(entry: HistoryEntry)
     case polishing(PolishProgress)
 }
 
@@ -19,6 +20,20 @@ public struct PipelineCompletion: Sendable {
     }
 }
 
+private enum PipelineFailure: LocalizedError {
+    case alreadyRecording
+    case asrFailed(String)
+    case history(Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyRecording: return "录音尚未结束"
+        case .asrFailed(let reason): return "\(reason)，录音已留底，可在历史菜单中打开"
+        case .history(let error): return "历史写入失败，录音保留在录音目录：\(error.localizedDescription)"
+        }
+    }
+}
+
 package protocol RealtimeASRSession: Sendable {
     var currentLiveCharCount: Int { get async }
     func start() async throws
@@ -28,6 +43,18 @@ package protocol RealtimeASRSession: Sendable {
 }
 
 extension DashScopeRealtimeASR: RealtimeASRSession {}
+
+// The synchronous cancellation handler and the throwing path must join the same cleanup.
+private actor ASRCleanup {
+    private var cancellation: Task<Void, Never>?
+
+    func cancel(_ asr: any RealtimeASRSession) async {
+        if cancellation == nil {
+            cancellation = Task { await asr.cancel() }
+        }
+        await cancellation?.value
+    }
+}
 
 package typealias PolishHandler = @Sendable (
     String, String?, String?, (@Sendable (PolishProgress) -> Void)?
@@ -52,6 +79,9 @@ public actor RecordingPipeline {
 
     private var asrClient: (any RealtimeASRSession)?
     private var wavWriter: WAVWriter?
+    private var audioFeed: AsyncStream<Data>.Continuation?
+    private var sender: Task<Void, Never>?
+    private var droppedBytes = 0
     private var currentVocab: Vocab = Vocab()
     private var currentActiveApp: String?
     private var currentEntryID: String = ""
@@ -97,6 +127,7 @@ public actor RecordingPipeline {
     }
 
     public func start(activeApp: String?) async throws {
+        guard asrClient == nil else { throw PipelineFailure.alreadyRecording }
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         self.currentVocab = vocab
         self.currentActiveApp = activeApp
@@ -104,11 +135,35 @@ public actor RecordingPipeline {
         self.startedAt = Date()
 
         let audioURL = recordingsDirectory.appendingPathComponent("\(currentEntryID).wav")
-        self.wavWriter = try? WAVWriter(url: audioURL)
+        historyStore.registerActiveAudioPath(audioURL.path)
+        do {
+            wavWriter = try WAVWriter(url: audioURL)
+        } catch {
+            historyStore.unregisterActiveAudioPath(audioURL.path)
+            throw error
+        }
 
         let asr = asrFactory(config.asr, vocab.asrCorpusText(), onLiveText, onLog)
-        self.asrClient = asr
-        try await asr.start()
+        asrClient = asr
+        do {
+            try await asr.start()
+            try Task.checkCancellation()
+        } catch {
+            await cancel()
+            throw error
+        }
+        guard wavWriter != nil else { throw CancellationError() }
+
+        // Keep WebSocket latency off the local write path. 100 normal 100 ms chunks = 10 s.
+        let (stream, feed) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(100))
+        audioFeed = feed
+        droppedBytes = 0
+        sender = Task {
+            for await chunk in stream {
+                guard !Task.isCancelled else { break }
+                await asr.sendAudioChunk(chunk)
+            }
+        }
     }
 
     public func updateActiveApp(_ activeApp: String?) {
@@ -116,113 +171,158 @@ public actor RecordingPipeline {
     }
 
     public func appendAudio(_ pcmChunk: Data) async {
-        wavWriter?.append(pcmChunk)
-        if let asr = asrClient {
-            await asr.sendAudioChunk(pcmChunk)
+        guard let writer = wavWriter, let feed = audioFeed, !pcmChunk.isEmpty else { return }
+        writer.append(pcmChunk)
+        switch feed.yield(pcmChunk) {
+        case .dropped(let lost): droppedBytes += lost.count
+        case .enqueued: break
+        default: droppedBytes += pcmChunk.count
         }
     }
 
     public func cancel() async {
-        if let asr = asrClient {
-            await asr.cancel()
-        }
-        asrClient = nil
-        if let writer = wavWriter {
-            writer.close()
-            try? FileManager.default.removeItem(at: writer.url)
-        }
+        guard let writer = wavWriter else { return }
         wavWriter = nil
+        audioFeed?.finish()
+        audioFeed = nil
+        sender?.cancel()
+        sender = nil
+        let asr = asrClient
+        asrClient = nil
+        do {
+            try writer.close()
+            try FileManager.default.removeItem(at: writer.url)
+        } catch {
+            onLog?("取消录音时清理失败：\(error.localizedDescription)")
+        }
+        historyStore.unregisterActiveAudioPath(writer.url.path)
+        await asr?.cancel()
+    }
+
+    private func persist(_ entry: HistoryEntry) throws {
+        do { try historyStore.upsert(entry) }
+        catch { throw PipelineFailure.history(error) }
     }
 
     public func finishAndPolish(
         skipPolish: Bool = false,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
-        guard let asr = asrClient else { return nil }
+        guard let asr = asrClient, let writer = wavWriter else { return nil }
+        // Take ownership before suspending: cancel() must never delete a stopped recording.
+        wavWriter = nil
+        audioFeed?.finish()
+        audioFeed = nil
+        let audioPath = writer.url.path
         defer {
+            historyStore.unregisterActiveAudioPath(audioPath)
+            sender = nil
             asrClient = nil
-            wavWriter = nil
         }
 
-        let audioPath = wavWriter?.url.path
-        let audioDuration = wavWriter?.durationSeconds ?? Date().timeIntervalSince(startedAt ?? Date())
-        wavWriter?.close()
-
-        let liveChars = await asr.currentLiveCharCount
-        onStage?(.finalizingASR(liveChars: liveChars))
-
-        let asrResult = try await asr.finish(waitTimeoutSeconds: 6.0)
-        let raw = asrResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else {
-            if let path = audioPath {
-                try? FileManager.default.removeItem(atPath: path)
-            }
-            return nil
-        }
-
-        // Persist raw ASR transcript immediately BEFORE calling LLM so long monologues are never lost.
+        // Even if the disk failed, salvage any server transcript before reporting the error.
+        var closeFailure: Error?
+        do { try writer.close() } catch { closeFailure = error }
+        let pendingSender = sender
+        let cleanup = ASRCleanup()
         var entry = HistoryEntry(
-            id: currentEntryID,
-            createdAt: startedAt ?? Date(),
-            durationSeconds: audioDuration,
-            activeApp: currentActiveApp,
-            rawText: raw,
-            polishedText: nil,
-            audioPath: audioPath,
-            asrLatencyMs: asrResult.finishLatencyMs,
-            polishLatencyMs: nil,
-            status: .rawSaved,
-            errorMessage: nil
+            id: currentEntryID, createdAt: startedAt ?? Date(), durationSeconds: writer.durationSeconds,
+            activeApp: currentActiveApp, rawText: "", audioPath: audioPath
         )
-        historyStore.upsert(entry)
+        let result: ASRResult
+        do {
+            result = try await withTaskCancellationHandler {
+                onStage?(.finalizingASR(liveChars: await asr.currentLiveCharCount))
+                await pendingSender?.value
+                try Task.checkCancellation()
+                return try await asr.finish(waitTimeoutSeconds: 6.0)
+            } onCancel: {
+                pendingSender?.cancel()
+                Task { await cleanup.cancel(asr) }
+            }
+            // An interrupted ASR may return empty text instead of throwing.
+            try Task.checkCancellation()
+        } catch {
+            await cleanup.cancel(asr)
+            if Task.isCancelled || error is CancellationError {
+                historyStore.protectUnsavedAudioPath(audioPath)
+                throw CancellationError()
+            }
+            let description = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = description.isEmpty ? "语音识别失败" : description
+            entry.status = .asrFailed
+            entry.errorMessage = reason
+            try persist(entry)
+            if let closeFailure { throw closeFailure }
+            throw PipelineFailure.asrFailed(reason)
+        }
 
+        let raw = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lostBytes = result.droppedAudioBytes + droppedBytes
+        let incomplete = !result.serverConfirmedFinish || result.encounteredTransportError || lostBytes != 0
+        entry.rawText = raw
+        entry.asrLatencyMs = result.finishLatencyMs
+        guard !raw.isEmpty else {
+            if !incomplete && closeFailure == nil {
+                try FileManager.default.removeItem(at: writer.url)
+                return nil
+            }
+            let reason: String
+            if lostBytes > 0 {
+                reason = "识别时丢失 \(lostBytes) 字节音频"
+            } else {
+                reason = result.encounteredTransportError ? "识别连接异常" : "服务端未确认识别结束"
+            }
+            entry.status = .asrFailed
+            entry.errorMessage = closeFailure?.localizedDescription ?? reason
+            try persist(entry)
+            if let closeFailure { throw closeFailure }
+            throw PipelineFailure.asrFailed(reason)
+        }
+
+        if incomplete {
+            let reason = lostBytes > 0 ? "丢失 \(lostBytes) 字节音频" : "连接异常或结束未确认"
+            entry.asrWarning = "\(reason)，转写可能不完整，已保留录音"
+        }
+        entry.errorMessage = closeFailure?.localizedDescription ?? entry.asrWarning
+        try persist(entry)
+        onStage?(.rawSaved(entry: entry))
+        if let closeFailure { throw closeFailure }
+        try Task.checkCancellation()
+
+        let polished: PolishResult
         if skipPolish || !config.llm.enabled {
-            entry.polishedText = raw
-            entry.status = .completed
-            historyStore.upsert(entry)
-            return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: false, chunkCount: 1)
+            polished = PolishResult(text: raw, latencyMs: 0, skipped: true)
+        } else {
+            let recentHistory = RecentHistoryContext.build(
+                rawTranscript: raw, activeApp: currentActiveApp,
+                entries: historyStore.recent(), excludeEntryID: currentEntryID
+            )
+            let polish = polisherFactory(config.llm, currentVocab)
+            do {
+                polished = try await polish(raw, currentActiveApp, recentHistory) { progress in
+                    onStage?(.polishing(progress))
+                }
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                entry.status = .polishFailed
+                entry.errorMessage = error.localizedDescription
+                try persist(entry)
+                guard config.fallbackToRawOnPolishError else { throw error }
+                return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: true)
+            }
         }
 
         try Task.checkCancellation()
-
-        let recentHistory = RecentHistoryContext.build(
-            rawTranscript: raw,
-            activeApp: currentActiveApp,
-            entries: historyStore.recent(),
-            excludeEntryID: currentEntryID
+        entry.polishedText = polished.text
+        entry.polishLatencyMs = polished.skipped ? nil : polished.latencyMs
+        entry.status = .completed
+        // The persisted rawSaved entry protects the file until the completed commit succeeds.
+        historyStore.unregisterActiveAudioPath(audioPath)
+        try persist(entry)
+        return PipelineCompletion(
+            entry: entry, textToOutput: polished.text, usedRawFallback: false, chunkCount: polished.chunkCount
         )
-
-        let polish = polisherFactory(config.llm, currentVocab)
-        do {
-            let polishResult = try await polish(raw, currentActiveApp, recentHistory) { progress in
-                onStage?(.polishing(progress))
-            }
-            entry.polishedText = polishResult.text
-            entry.polishLatencyMs = polishResult.latencyMs
-            entry.status = .completed
-            entry.errorMessage = nil
-            historyStore.upsert(entry)
-            return PipelineCompletion(
-                entry: entry,
-                textToOutput: polishResult.text,
-                usedRawFallback: false,
-                chunkCount: polishResult.chunkCount
-            )
-        } catch is CancellationError {
-            // Keep entry cleanly persisted as `rawSaved` in history so user never loses raw speech.
-            throw CancellationError()
-        } catch {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            entry.status = .polishFailed
-            entry.errorMessage = error.localizedDescription
-            historyStore.upsert(entry)
-            if config.fallbackToRawOnPolishError {
-                return PipelineCompletion(entry: entry, textToOutput: raw, usedRawFallback: true, chunkCount: 1)
-            }
-            throw error
-        }
     }
 
     public static func retryPolish(
@@ -254,24 +354,26 @@ public actor RecordingPipeline {
         )
         let polish = polisherFactory(config.llm, vocab)
         var updated = entry
+        let result: PolishResult
         do {
-            let result = try await polish(entry.rawText, entry.activeApp, recentHistory, onProgress)
-            updated.polishedText = result.text
-            updated.polishLatencyMs = result.latencyMs
-            updated.status = .completed
-            updated.errorMessage = nil
-            historyStore.upsert(updated)
-            return updated
-        } catch is CancellationError {
-            throw CancellationError()
+            try Task.checkCancellation()
+            result = try await polish(entry.rawText, entry.activeApp, recentHistory, onProgress)
+            try Task.checkCancellation()
         } catch {
-            if Task.isCancelled {
-                throw CancellationError()
+            let cancelled = Task.isCancelled || error is CancellationError
+            if (entry.polishedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.status = .polishFailed
+                updated.errorMessage = cancelled ? "已取消重新润色" : error.localizedDescription
+                try historyStore.upsert(updated)
             }
-            updated.status = .polishFailed
-            updated.errorMessage = error.localizedDescription
-            historyStore.upsert(updated)
+            if cancelled { throw CancellationError() }
             throw error
         }
+        updated.polishedText = result.text
+        updated.polishLatencyMs = result.latencyMs
+        updated.status = .completed
+        updated.errorMessage = entry.asrWarning
+        try historyStore.upsert(updated)
+        return updated
     }
 }

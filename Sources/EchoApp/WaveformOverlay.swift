@@ -238,6 +238,8 @@ struct WaveformPillView: View {
                 return "收尾识别中…（已识别 \(liveChars) 字）"
             }
             return "收尾识别中…"
+        case .rawSaved(let entry):
+            return "原文已保存（\(entry.rawText.count) 字）"
         case .polishing(let p):
             let chunkTag = p.chunkCount > 1 ? "·\(p.chunkCount)段并发" : ""
             if p.generatedChars == 0 {

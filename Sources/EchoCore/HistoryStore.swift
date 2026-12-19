@@ -1,6 +1,7 @@
 import Foundation
 
 public enum HistoryStatus: String, Codable, Sendable {
+    case asrFailed = "asr_failed"
     case rawSaved = "raw_saved"
     case completed = "completed"
     case polishFailed = "polish_failed"
@@ -18,6 +19,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public var polishLatencyMs: Int?
     public var status: HistoryStatus
     public var errorMessage: String?
+    /// Persists independently of polish success, including after retries.
+    public var asrWarning: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -64,8 +67,11 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
 public final class HistoryStore: @unchecked Sendable {
     private let fileURL: URL
     private let recordingsDir: URL
-    private let limit: Int
-    private let keepRecordings: Int
+    private var limit: Int
+    private var keepRecordings: Int
+    private var activeAudioPaths: Set<String> = []
+    private var unsavedAudioPaths: Set<String> = []
+    private var loadError: Error?
     private let lock = NSLock()
     private var entries: [HistoryEntry] = []
 
@@ -91,62 +97,86 @@ public final class HistoryStore: @unchecked Sendable {
         self.recordingsDir = recordingsDir
         self.limit = max(1, limit)
         self.keepRecordings = max(0, keepRecordings)
-        self.entries = loadFromDisk()
+        do {
+            entries = try loadFromDisk()
+        } catch CocoaError.fileReadNoSuchFile {
+            // First launch.
+        } catch {
+            // Never replace an unreadable history with an empty snapshot.
+            loadError = error
+        }
     }
 
     public func recent() -> [HistoryEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries
+        lock.withLock { Array(entries.prefix(limit)) }
     }
 
-    public func upsert(_ entry: HistoryEntry) {
+    public func updateRetention(limit: Int, keepRecordings: Int) {
+        lock.withLock {
+            self.limit = max(1, limit)
+            self.keepRecordings = max(0, keepRecordings)
+        }
+    }
+
+    public func registerActiveAudioPath(_ path: String) {
+        lock.withLock { _ = activeAudioPaths.insert(path) }
+    }
+
+    public func unregisterActiveAudioPath(_ path: String) {
+        lock.withLock { _ = activeAudioPaths.remove(path) }
+    }
+
+    // A cancelled ASR finish leaves no history entry to protect its finalized recording.
+    func protectUnsavedAudioPath(_ path: String) {
+        lock.withLock { _ = unsavedAudioPaths.insert(path) }
+    }
+
+    public func upsert(_ entry: HistoryEntry) throws {
         lock.lock()
         defer { lock.unlock() }
 
-        if let idx = entries.firstIndex(where: { $0.id == entry.id }) {
-            entries[idx] = entry
+        var next = Array(entries.prefix(limit))
+        if let idx = next.firstIndex(where: { $0.id == entry.id }) {
+            next[idx] = entry
         } else {
-            entries.insert(entry, at: 0)
+            next.insert(entry, at: 0)
+            if next.count > limit { next.removeLast() }
         }
-        if entries.count > limit {
-            entries = Array(entries.prefix(limit))
+        do {
+            if let loadError { throw loadError }
+            try saveToDiskLocked(next)
+        } catch {
+            if let path = entry.audioPath { unsavedAudioPaths.insert(path) }
+            throw error
         }
-        saveToDiskLocked()
+        entries = next
+        if let path = entry.audioPath { unsavedAudioPaths.remove(path) }
         pruneOldRecordingsLocked()
     }
 
-    private func loadFromDisk() -> [HistoryEntry] {
-        guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
-            return []
-        }
-        var parsed: [HistoryEntry] = []
-        for line in content.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
-            if let entry = try? decoder.decode(HistoryEntry.self, from: data) {
-                parsed.append(entry)
-            }
-        }
-        parsed.sort { $0.createdAt > $1.createdAt }
-        return Array(parsed.prefix(limit))
+    private func loadFromDisk() throws -> [HistoryEntry] {
+        let data = try Data(contentsOf: fileURL)
+        // Decode per line: a damaged record (even invalid UTF-8) must not hide its neighbours.
+        return data.split(separator: 0x0A).compactMap { line in
+            try? decoder.decode(HistoryEntry.self, from: Data(line))
+        }.sorted { $0.createdAt > $1.createdAt }
     }
 
-    private func saveToDiskLocked() {
+    private func saveToDiskLocked(_ next: [HistoryEntry]) throws {
         let fm = FileManager.default
-        let parent = fileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
-
-        var lines: [String] = []
-        for entry in entries {
-            if let data = try? encoder.encode(entry),
-               let line = String(data: data, encoding: .utf8) {
-                lines.append(line)
-            }
+        try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        var data = Data()
+        for entry in next {
+            data.append(try encoder.encode(entry))
+            data.append(0x0A)
         }
-        let body = lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
-        try? body.data(using: .utf8)?.write(to: fileURL, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try data.write(to: fileURL, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        let attributes = try fm.attributesOfItem(atPath: fileURL.path)
+        guard attributes[.posixPermissions] as? Int == 0o600 else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: fileURL.path])
+        }
     }
 
     private func pruneOldRecordingsLocked() {
@@ -157,7 +187,16 @@ public final class HistoryStore: @unchecked Sendable {
             options: [.skipsHiddenFiles]
         ) else { return }
 
-        let wavs = files.filter { $0.pathExtension.lowercased() == "wav" }
+        var protected = activeAudioPaths.union(unsavedAudioPaths)
+        for entry in entries where entry.status != .completed || entry.asrWarning != nil {
+            if let path = entry.audioPath { protected.insert(path) }
+        }
+        // Directory enumeration on macOS can return /private/var/... for /var/... inputs.
+        let protectedPaths = Set(protected.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        let wavs = files.filter {
+            $0.pathExtension.lowercased() == "wav" && !protectedPaths.contains($0.standardizedFileURL.path)
+                && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
         guard wavs.count > keepRecordings else { return }
 
         let sorted = wavs.sorted { a, b in

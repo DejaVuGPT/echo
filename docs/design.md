@@ -28,7 +28,15 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
 
 1. 服务端自动切句（`server_vad`）：百炼 Realtime 的 Manual 模式建议单段不超过 60 秒。Echo 启用 `turn_detection: { type: "server_vad", threshold: 0.2, silence_duration_ms: 800 }`，按自然停顿不断产出 `conversation.item.input_audio_transcription.completed` 句段，`TranscriptAccumulator` 持续累加，结束后自动拼合。
 2. 断线自动重连与 10 秒缓冲：若长达十几分钟的录音期间发生 Wi-Fi 切换或 WebSocket 断开，客户端先把当前未落定的 `partialText + stash` 转为已完成句段，缓存重连期间最多 10 秒（320 KB）PCM 分片，指数退避重连并重发 `session.update` 后继续推流。
-3. 原文先落盘再润色：按结束键收到 ASR 原文后立刻落盘 `entries.jsonl`（状态 `raw_saved`）并保留最近 5 条原始 `.wav` 文件。润色阶段使用 SSE 流式接收、120 秒请求超时，并在原文超过 `llm.chunkPolishThresholdChars`（默认 1200 字）时按自然句边界自动拆分为均衡片段并发润色（`chunkTargetChars` 默认 850、`maxConcurrentChunks` 默认 3，`TranscriptChunker` 避开续句词与半句收尾处切分，每段携带前段末尾只读 `<context>` 保持语义衔接），在保证 3～4 分钟内整段全局连贯的同时压缩更长口述的等待耗时；整理期间胶囊实时透出阶段进度与字数，支持 `Esc` 随时取消而不丢原文；若润色失败，自动按配置回退贴入 ASR 原文，并在菜单栏历史中保留「复制原文」「重新润色并复制」「显示录音文件」入口。
+3. 原文先落盘再润色：按结束键收到 ASR 原文后立刻落盘 `entries.jsonl`（状态 `raw_saved`），原子写入并校验 `0600` 成功后才通知 `rawSaved` 并开始润色。润色阶段使用 SSE 流式接收、120 秒请求超时，并在原文超过 `llm.chunkPolishThresholdChars`（默认 1200 字）时按自然句边界自动拆分为均衡片段并发润色（`chunkTargetChars` 默认 850、`maxConcurrentChunks` 默认 3，`TranscriptChunker` 避开续句词与半句收尾处切分，每段携带前段末尾只读 `<context>` 保持语义衔接），在保证 3～4 分钟内整段全局连贯的同时压缩更长口述的等待耗时；整理期间胶囊实时透出阶段进度与字数，支持 `Esc` 随时取消而不丢原文；若润色失败，自动按配置回退贴入 ASR 原文，并在菜单栏历史中保留「复制原文」「重新润色并复制」「显示录音文件」入口。
+
+### 录音与历史的失败处理
+
+- `WAVWriter` 以 `0600` 独占创建文件，逐片写入，仅计入写入成功的字节。停录时同步回写头部、刷盘并关闭，报告最早的写入或关闭错误。常规读取拒绝截断、奇数字节 PCM 及未回写的占位头；仅显式调用 `readPCM16AllowingUnfinalizedHeader(from:)` 才会从 Echo 的零长度占位头后恢复完整样本。
+- 管线先写本地 WAV，再将音频交给独立发送任务。发送缓冲最多容纳 100 个分片，溢出只影响转写，丢弃字节数计入告警。停录先关闭 WAV，再等待发送任务和 ASR 收尾。
+- 仅在收到 `session.finished`、无传输错误、无丢片、WAV 正常关闭且转写为空时，按无语音删除 WAV。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
+- App 只持有一个 `HistoryStore`，配置重载只更新保留策略。保存失败不发布内存快照、不清理录音。默认保留最近 5 条普通录音；在途录音、当前历史中的 `raw_saved` / `asr_failed` / `polish_failed` 及有转写告警的录音均不计入配额，配额为 0 也受保护。
+- 取消整理后，迟到结果不能覆盖已保存原文。重新润色失败或取消时保留已有整理稿；没有成功稿时标记 `polish_failed`。
 
 ## 3. 双层个人词表规范（`~/.config/echo/vocab.txt`）
 

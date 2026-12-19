@@ -19,7 +19,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotkeyManager: HotkeyManager?
 
     private var config: EchoConfig = EchoConfig()
-    private var historyStore: HistoryStore = HistoryStore()
+    private let historyStore = HistoryStore()
     private var pipeline: RecordingPipeline?
     private var polishingTask: Task<Void, Never>?
     private var state: AppState = .idle
@@ -53,7 +53,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func reloadConfig() -> Bool {
         do {
             config = try ConfigLoader.load()
-            historyStore = HistoryStore(
+            historyStore.updateRetention(
                 limit: config.historyLimit,
                 keepRecordings: config.keepAudioRecordings
             )
@@ -271,10 +271,13 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 try Task.checkCancellation()
 
+                let warning = completion.entry.asrWarning
+                if let warning { self.lastErrorText = warning }
                 let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 if let targetPID, let currentPID, currentPID != targetPID {
                     ClipboardPaster.copyToClipboard(completion.textToOutput)
-                    self.overlay.showToast("已切换窗口，整理稿已复制（Cmd+V 粘贴）", isError: false, duration: 2.8)
+                    self.overlay.showToast(warning.map { "已复制。\($0)" } ?? "已切换窗口，整理稿已复制（Cmd+V 粘贴）",
+                                           isError: warning != nil, duration: 2.8)
                     return
                 }
 
@@ -285,7 +288,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 switch outcome {
                 case .pasted:
-                    if completion.usedRawFallback {
+                    if let warning {
+                        self.overlay.showToast(warning, isError: true, duration: 3.5)
+                    } else if completion.usedRawFallback {
                         self.lastErrorText = completion.entry.errorMessage
                         self.overlay.showToast("润色失败，已贴入 ASR 原文", isError: true, duration: 2.8)
                     } else {
@@ -454,27 +459,35 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let fmt = DateFormatter()
             fmt.dateFormat = "HH:mm"
             for entry in items {
-                let badge = entry.status == .polishFailed ? "[未润色] " : ""
+                let badge: String
+                switch entry.status {
+                case .asrFailed: badge = "[识别失败] "
+                case .polishFailed: badge = "[未润色] "
+                default: badge = entry.asrWarning == nil ? "" : "[转写可能不完整] "
+                }
                 let title = "\(fmt.string(from: entry.createdAt)) \(badge)\(entry.preview)"
-                let row = NSMenuItem(title: title, action: #selector(copyPreferredEntry(_:)), keyEquivalent: "")
-                row.target = self
-                row.representedObject = entry
-
+                let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 let rowSub = NSMenu()
-                let copyPolished = NSMenuItem(title: "复制整理稿", action: #selector(copyPreferredEntry(_:)), keyEquivalent: "")
-                copyPolished.target = self
-                copyPolished.representedObject = entry
-                rowSub.addItem(copyPolished)
-
-                let copyRaw = NSMenuItem(title: "复制 ASR 原文", action: #selector(copyRawEntry(_:)), keyEquivalent: "")
-                copyRaw.target = self
-                copyRaw.representedObject = entry
-                rowSub.addItem(copyRaw)
-
-                let retry = NSMenuItem(title: "重新润色并复制", action: #selector(retryPolishEntry(_:)), keyEquivalent: "")
-                retry.target = self
-                retry.representedObject = entry
-                rowSub.addItem(retry)
+                if entry.status == .asrFailed {
+                    let reason = entry.errorMessage?.replacingOccurrences(of: "\n", with: " ") ?? "识别失败"
+                    let summary = NSMenuItem(title: String(reason.prefix(80)), action: nil, keyEquivalent: "")
+                    summary.isEnabled = false
+                    rowSub.addItem(summary)
+                } else {
+                    row.action = #selector(copyPreferredEntry(_:))
+                    row.target = self
+                    row.representedObject = entry
+                    for (label, action) in [
+                        ("复制整理稿", #selector(copyPreferredEntry(_:))),
+                        ("复制 ASR 原文", #selector(copyRawEntry(_:))),
+                        ("重新润色并复制", #selector(retryPolishEntry(_:)))
+                    ] {
+                        let item = NSMenuItem(title: label, action: action, keyEquivalent: "")
+                        item.target = self
+                        item.representedObject = entry
+                        rowSub.addItem(item)
+                    }
+                }
 
                 if let audioPath = entry.audioPath, FileManager.default.fileExists(atPath: audioPath) {
                     let reveal = NSMenuItem(title: "在访达中显示录音文件", action: #selector(revealAudio(_:)), keyEquivalent: "")

@@ -200,11 +200,21 @@ public struct ASRResult: Sendable {
     public let reconnectCount: Int
     public let finishLatencyMs: Int
 
-    public init(transcript: String, segmentCount: Int, reconnectCount: Int, finishLatencyMs: Int) {
+    public let serverConfirmedFinish: Bool
+    public let droppedAudioBytes: Int
+    public let encounteredTransportError: Bool
+
+    public init(
+        transcript: String, segmentCount: Int, reconnectCount: Int, finishLatencyMs: Int,
+        serverConfirmedFinish: Bool = true, droppedAudioBytes: Int = 0, encounteredTransportError: Bool = false
+    ) {
         self.transcript = transcript
         self.segmentCount = segmentCount
         self.reconnectCount = reconnectCount
         self.finishLatencyMs = finishLatencyMs
+        self.serverConfirmedFinish = serverConfirmedFinish
+        self.droppedAudioBytes = droppedAudioBytes
+        self.encounteredTransportError = encounteredTransportError
     }
 }
 
@@ -270,6 +280,10 @@ public actor DashScopeRealtimeASR {
     private var isSocketConfigured = false
     private var reconnectCount = 0
     private var lastServerError: String?
+    private var serverConfirmedFinish = false
+    // Count input not successfully sent, including overflow and any unflushed suffix at stop.
+    private var unsentAudioBytes = 0
+    private var encounteredTransportError = false
     private var finishContinuation: CheckedContinuation<Void, Never>?
     private var configuredWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -324,12 +338,16 @@ public actor DashScopeRealtimeASR {
         accumulator = TranscriptAccumulator()
         reconnectCount = 0
         lastServerError = nil
+        serverConfirmedFinish = false
+        unsentAudioBytes = 0
+        encounteredTransportError = false
 
         try await openSocket(apiKey: key)
     }
 
     public func sendAudioChunk(_ pcmChunk: Data) async {
         guard isActive, !isFinishing, !pcmChunk.isEmpty else { return }
+        unsentAudioBytes += pcmChunk.count
 
         if isSocketConfigured, let socket = socketTask {
             await sendRawAudio(pcmChunk, on: socket)
@@ -355,11 +373,13 @@ public actor DashScopeRealtimeASR {
         if isSocketConfigured, let socket = socketTask {
             // Send 320ms trailing silence so server_vad cleanly closes the final word
             let silence = Data(repeating: 0, count: (AudioFormat.bytesPerSecond * 320) / 1000)
-            await sendRawAudio(silence, on: socket)
+            await sendRawAudio(silence, on: socket, isPadding: true)
 
-            if let finishPayload = try? RealtimeEventParser.buildSessionFinishPayload() {
-                try? await socket.sendText(finishPayload)
+            do {
+                try await socket.sendText(RealtimeEventParser.buildSessionFinishPayload())
                 onLog?("-> session.finish")
+            } catch {
+                encounteredTransportError = true
             }
 
             await waitForSessionFinished(timeoutSeconds: waitTimeoutSeconds)
@@ -380,7 +400,10 @@ public actor DashScopeRealtimeASR {
             transcript: finalTranscript,
             segmentCount: accumulator.completedSegments.count,
             reconnectCount: reconnectCount,
-            finishLatencyMs: finishMs
+            finishLatencyMs: finishMs,
+            serverConfirmedFinish: serverConfirmedFinish,
+            droppedAudioBytes: unsentAudioBytes,
+            encounteredTransportError: encounteredTransportError
         )
     }
 
@@ -437,6 +460,7 @@ public actor DashScopeRealtimeASR {
             await flushPendingChunks(on: task)
             completeConfiguredWaiters()
         } catch {
+            encounteredTransportError = true
             onLog?("session.update send failed: \(error.localizedDescription)")
         }
     }
@@ -451,13 +475,13 @@ public actor DashScopeRealtimeASR {
         }
     }
 
-    private func sendRawAudio(_ chunk: Data, on task: any RealtimeWebSocketTask) async {
-        guard let payload = try? RealtimeEventParser.buildAudioAppendPayload(pcmChunk: chunk) else {
-            return
-        }
+    private func sendRawAudio(_ chunk: Data, on task: any RealtimeWebSocketTask, isPadding: Bool = false) async {
         do {
+            let payload = try RealtimeEventParser.buildAudioAppendPayload(pcmChunk: chunk)
             try await task.sendText(payload)
+            if !isPadding && socketTask === task { unsentAudioBytes -= chunk.count }
         } catch {
+            encounteredTransportError = true
             onLog?("audio chunk send failed: \(error.localizedDescription)")
             enqueuePending(chunk)
             await handleDisconnect(from: task, reason: error.localizedDescription)
@@ -507,9 +531,11 @@ public actor DashScopeRealtimeASR {
             onLog?("<- completed (\(transcript.count) chars)")
             onUpdate?(accumulator.liveText)
         case .sessionFinished:
+            if isFinishing { serverConfirmedFinish = true }
             onLog?("<- session.finished")
             completeFinishWaiter()
         case .serverError(let code, let message):
+            encounteredTransportError = true
             lastServerError = code.map { "[\($0)] \(message)" } ?? message
             onLog?("<- error: \(lastServerError ?? message)")
             if isFinishing {
@@ -522,6 +548,7 @@ public actor DashScopeRealtimeASR {
 
     private func handleDisconnect(from task: any RealtimeWebSocketTask, reason: String) async {
         guard socketTask === task else { return }
+        if !serverConfirmedFinish { encounteredTransportError = true }
         if isFinishing || !isActive {
             completeConfiguredWaiters()
             completeFinishWaiter()
