@@ -32,6 +32,37 @@ class BenchmarkTests(unittest.TestCase):
             with self.subTest(outcome=expected):
                 self.assertEqual(bench.classify(code, entry, output), expected)
 
+    def test_rejects_escaping_paths_before_conversion_or_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            samples = base / "samples"
+            samples.mkdir()
+            outside = base / "outside.ogg"
+            outside.write_bytes(b"not audio")
+            (samples / "link.ogg").symlink_to(outside)
+            (samples / "fallback.pcm").write_bytes(bytes(16))
+            manifest = samples / "samples.json"
+            manifest.write_text(json.dumps([
+                {"filename": str(outside)},
+                {"audio_filename": "../outside.ogg", "id": "fallback"},
+                {"filename": "link.ogg"},
+                {"id": "../outside"},
+            ]))
+            output = base / "report.md"
+            argv = [str(SCRIPT), str(samples), "--manifest", str(manifest), "--output", str(output)]
+            with patch.object(sys, "argv", argv), patch.object(bench, "build_cli", return_value=Path("unused")), \
+                 patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()):
+                self.assertEqual(bench.main(), 1)
+                run.assert_not_called()
+            text = output.read_text()
+            self.assertIn("ASR 失败 4", text)
+            self.assertEqual(text.count("路径越界拒绝"), 4)
+            self.assertNotIn(str(outside), text)
+            with self.assertRaises(bench.RejectedSample):
+                bench.resolve_sample(samples.resolve(), {"name": "link.ogg"})
+            self.assertEqual(bench.resolve_sample(samples.resolve(), {"name": "", "id": "fallback"}),
+                             (samples / "fallback.pcm").resolve())
+
     def test_snapshot_and_isolated_replays(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -53,7 +84,7 @@ class BenchmarkTests(unittest.TestCase):
                 if cmd[0] == "swift":
                     builds.append(cmd)
                     return subprocess.CompletedProcess(cmd, 0)
-                self.assertEqual(cmd[:3], ["/test-bin/echo-cli", "replay", "--fast"])
+                self.assertEqual(cmd[:4], ["/test-bin/echo-cli", "replay", "--save-history", "--fast"])
                 root = Path(kwargs["env"]["ECHO_CONFIG_DIR"])
                 self.assertNotIn(root, roots)
                 roots.append(root)

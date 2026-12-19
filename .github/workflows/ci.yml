@@ -32,5 +32,7 @@ jobs:
         run: python3 -m unittest Tests/test_benchmark_samples.py
       - name: Build CLI
         run: swift build --product echo-cli
+      - name: Test CLI isolation and redaction
+        run: python3 -m unittest Tests/test_cli.py
       - name: Package and verify Echo.app
         run: ./scripts/build-app.sh

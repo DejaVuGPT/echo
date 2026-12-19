@@ -27,12 +27,12 @@ Echo 是个人自用的极简 macOS 菜单栏语音输入工具。
 1. 应用纯 Swift，使用 SwiftPM 和命令行打包。零第三方依赖，不建 Xcode 工程，纯 CommandLineTools 可完整编译测试。
 2. `EchoCore` 只依赖 Foundation，不引入 AppKit、Carbon、AVFoundation 或 CoreAudio。可测试的业务状态与算法留在核心库，平台资源生命周期由 `EchoApp` 管理。
 3. 全局热键使用 Carbon `RegisterEventHotKey`，不申请输入监控；浮窗使用非激活 `NSPanel`，不抢焦点。
-4. 本地 WAV 保序、增量写入，不等待网络。网络异常不得误删唯一录音。
-5. ASR 原文成功落盘后才允许润色；文件写入失败必须报告，不得当作成功。
+4. 本地 WAV 保序增量写入 `recordings/pending/`，不等待网络。只有无告警且已完成的录音才转入顶层配额，清理不得进入 pending。
+5. ASR 原文成功落盘后才允许润色。历史写入须加跨进程锁并重读合并；失败必须报告，取消或迟到的重试不得覆盖成功稿。
 6. 会话资源有明确所有者，旧任务不得修改新会话。所有出口清理 tap 和临时热键，恢复静音。
-7. 测试、CLI 开发调试和批量评测默认隔离。使用临时 `ECHO_CONFIG_DIR`，不得触碰或污染真实 `~/.config/echo/`。
-8. 不抓取屏幕或编辑器正文，不读剪贴板历史，不跨应用注入最近历史。密钥和敏感错误正文不得写入日志、历史或仓库，也不得打印。
-9. 交付前必须通过下列四项验证；不要跳过失败项、删错误分支或用无断言测试凑覆盖率。
+7. 测试、CLI 调试和评测用临时 `ECHO_CONFIG_DIR`，不得触碰真实 `~/.config/echo/`。回放默认隔离，只有显式 `--save-history` 才写目标历史；评测禁止读取目录外的样本。
+8. 不抓取屏幕或编辑器正文，不读剪贴板历史，不跨应用注入最近历史。写剪贴板和发粘贴键前复核应用 PID。不得记录或打印密钥、URL 凭据及查询参数、敏感错误正文。
+9. 交付前必须通过下列验证；不要跳过失败项、删错误分支或用无断言测试凑覆盖率。
 10. 覆盖 `/Applications/Echo.app`、运行 `scripts/deploy-macbook.sh` 双机同步或修改远程配置须逐项获得明确授权。普通改动不替换运行中的 App。
 
 ## 开发与验证
@@ -48,6 +48,7 @@ Echo 是个人自用的极简 macOS 菜单栏语音输入工具。
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli
+python3 -m unittest Tests/test_cli.py
 ./scripts/build-app.sh
 ```
 

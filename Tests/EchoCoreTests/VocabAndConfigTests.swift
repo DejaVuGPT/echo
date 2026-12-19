@@ -70,6 +70,51 @@ extension TestRunner {
             }
         }
 
+        await runTest("pasteRechecksAppAfterSnapshotAndBeforePosting") {
+            try await MainActor.run {
+                @MainActor func simulate(_ pids: [pid_t?], writeOK: Bool = true, copyOK: Bool = true) -> (PasteOutcome, [String]) {
+                    var sequence = pids.makeIterator()
+                    var events = ["snapshot"]
+                    let result = PasteGuard.commit(
+                        expectedPID: 42,
+                        frontmostPID: { events.append("pid"); return sequence.next() ?? nil },
+                        write: { events.append("write"); return writeOK },
+                        post: { events.append("post") },
+                        copy: { events.append("copy"); return copyOK }
+                    )
+                    return (result, events)
+                }
+                for changed: pid_t? in [nil, 43] {
+                    let early = simulate([changed])
+                    try expect(early.0 == .copiedDueToAppSwitch && early.1 == ["snapshot", "pid", "copy"],
+                               "snapshot-time switch allowed a transient write or paste")
+                    let late = simulate([42, changed])
+                    try expect(late.0 == .copiedDueToAppSwitch && late.1 == ["snapshot", "pid", "write", "pid", "copy"],
+                               "write-time switch posted Cmd+V")
+                }
+                let failed = simulate([42], writeOK: false)
+                try expect(failed.0 == .pasteFailed && !failed.1.contains("post"), "posted Cmd+V despite failed write")
+                try expect(simulate([nil], copyOK: false).0 == .pasteFailed, "copy failure reported as success")
+                let ok = simulate([42, 42])
+                try expect(ok.0 == .pasted && ok.1 == ["snapshot", "pid", "write", "pid", "post"], "wrong paste order")
+            }
+        }
+
+        await runTest("endpointSummariesStripCredentialsAndQueries") {
+            for (url, expected) in [
+                ("wss://user:pass@example.invalid:8443/asr?api_key=xxx&token=yyy#frag", "wss://example.invalid:8443/asr"),
+                ("https://example.invalid/v1?arbitrary=private#frag", "https://example.invalid/v1"),
+                ("not a URL?token=private", "无效地址"),
+                ("https:///missing-host?key=secret", "无效地址")
+            ] {
+                try expect(ErrorSanitizer.endpointSummary(url) == expected, "endpoint summary exposed private fields")
+                try expect(ASRError.invalidEndpoint(url).localizedDescription == "无效的 ASR WebSocket 地址：" + expected,
+                           "ASR endpoint leaked")
+                try expect(PolishError.invalidEndpoint(url).localizedDescription == "无效的 LLM 接口地址：" + expected,
+                           "LLM endpoint leaked")
+            }
+        }
+
         await runTest("configAPIKeyResolutionPrefersDirectOverEnv") {
             let asrDirect = ASRConfig(apiKey: "direct-key", apiKeyEnv: "TEST_ASR_KEY")
             try expect(asrDirect.resolvedAPIKey(environment: ["TEST_ASR_KEY": "env-key"]) == "direct-key", "direct key should win")

@@ -192,6 +192,99 @@ extension TestRunner {
             try expect(reopened.recent().map(\.id) == [entry.id], "damaged lines hid valid history")
         }
 
+        await runTest("historyWritersMergeUnderPrivateSiblingLock") {
+            let dir = root.appendingPathComponent("writers")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            func openStore() -> HistoryStore { HistoryStore(fileURL: file, recordingsDir: dir) }
+            let first = openStore()
+            let other = openStore()
+            var draft = HistoryEntry(rawText: "原文")
+            try first.upsert(draft)
+            let stale = openStore()
+            let second = HistoryEntry(rawText: "来自另一个进程")
+            try other.upsert(second)
+            let old = draft
+            draft.status = .completed
+            draft.polishedText = "已整理"
+            try first.upsert(draft)
+            try stale.upsert(old)
+            let disk = openStore().recent()
+            try expect(Set(disk.map(\.id)) == [second.id, draft.id], "stale writer lost another process's record")
+            try expect(disk.first { $0.id == draft.id }?.preferredText == "已整理", "stale draft replaced success")
+            let attrs = try FileManager.default.attributesOfItem(atPath: file.path + ".lock")
+            try expect(attrs[.posixPermissions] as? Int == 0o600, "insecure history lock")
+            let stores = (0..<8).map { _ in openStore() }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for (i, store) in stores.enumerated() {
+                    group.addTask { try store.upsert(HistoryEntry(id: "concurrent-\(i)", rawText: "并发")) }
+                }
+                try await group.waitForAll()
+            }
+            try expect(openStore().recent().count == 10, "concurrent writers lost entries")
+        }
+
+        await runTest("historyReversesUncommittedPromotionBeforePruning") {
+            let dir = root.appendingPathComponent("interrupted-move")
+            let pending = dir.appendingPathComponent("pending")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+            let id = UUID().uuidString
+            let src = pending.appendingPathComponent(id + ".wav")
+            let dst = dir.appendingPathComponent(id + ".wav")
+            let marker = pending.appendingPathComponent(".promoting")
+            let pcm = Data([3, 0])
+            let writer = try WAVWriter(url: src)
+            writer.append(pcm)
+            try writer.close()
+            let draft = HistoryEntry(id: id, rawText: "原文", audioPath: src.path)
+            let store = HistoryStore(fileURL: file, recordingsDir: dir, keepRecordings: 0)
+            try store.upsert(draft)
+            var invalid = draft
+            invalid.status = .completed
+            invalid.durationSeconds = .nan
+            do {
+                try store.upsert(invalid)
+                throw TestFailure(description: "accepted invalid duration")
+            } catch is EncodingError {}
+            try expect(try AudioFormat.readPCM16(from: src) == pcm, "failed commit did not roll back move")
+            // Reproduce a crash after rename but before the atomic history replacement.
+            try Data(id.utf8).write(to: marker)
+            try FileManager.default.moveItem(at: src, to: dst)
+            let reopened = HistoryStore(fileURL: file, recordingsDir: dir, limit: 1, keepRecordings: 0)
+            try reopened.upsert(HistoryEntry(rawText: "下一条"))
+            try expect(try AudioFormat.readPCM16(from: src) == pcm, "pruned uncommitted promotion")
+            try expect(!FileManager.default.fileExists(atPath: marker.path), "promotion journal left active")
+        }
+
+        await runTest("historyPromotionDoesNotOverwriteExistingAudio") {
+            let dir = root.appendingPathComponent("collision")
+            let pending = dir.appendingPathComponent("pending")
+            let id = UUID().uuidString
+            let src = pending.appendingPathComponent(id + ".wav")
+            let dst = dir.appendingPathComponent(id + ".wav")
+            let history = dir.appendingPathComponent("entries.jsonl")
+            let store = HistoryStore(fileURL: history, recordingsDir: dir, keepRecordings: 0)
+            let writer = try WAVWriter(url: src)
+            writer.append(Data([7, 0]))
+            try writer.close()
+            var entry = HistoryEntry(id: id, rawText: "原文", audioPath: src.path)
+            try store.upsert(entry)
+            try Data([1, 2]).write(to: dst)
+            entry.status = .completed
+            entry.polishedText = "完成"
+            do {
+                try store.upsert(entry)
+                throw TestFailure(description: "clobbered an existing WAV")
+            } catch let error as POSIXError {
+                try expect(error.code == .EEXIST, "wrong promotion collision diagnostic")
+            }
+            try expect(try Data(contentsOf: dst) == Data([1, 2]), "overwrote existing audio")
+            try expect(try AudioFormat.readPCM16(from: src) == Data([7, 0]), "lost pending audio")
+            let disk = HistoryStore(fileURL: history, recordingsDir: dir).recent()
+            try expect(disk.first?.status == .rawSaved && disk.first?.audioPath == src.path,
+                       "published uncommitted path after move failed")
+        }
+
         await runTest("historyFailureRollsBackWithoutPruning") {
             let dir = root.appendingPathComponent("failed-history")
             let file = dir.appendingPathComponent("entries.jsonl")

@@ -409,7 +409,7 @@ extension TestRunner {
                     case .missingAPIKey(let env):
                         try expect(env == missing && error.localizedDescription.contains(missing), "missing key hint")
                     case .invalidEndpoint(let endpoint):
-                        try expect(endpoint == config.baseUrl && error.localizedDescription.contains("无效"), "endpoint hint")
+                        try expect(endpoint == ErrorSanitizer.endpointSummary(config.baseUrl) && error.localizedDescription.contains("无效"), "endpoint hint")
                     default: throw TestFailure(description: "unexpected config error")
                     }
                 }

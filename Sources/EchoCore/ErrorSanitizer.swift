@@ -1,7 +1,19 @@
 import Foundation
 
 /// Reduce upstream errors before they can reach a log, menu, or history entry.
-enum ErrorSanitizer {
+package enum ErrorSanitizer {
+    package static func endpointSummary(_ rawURL: String) -> String {
+        guard var parts = URLComponents(string: rawURL, encodingInvalidCharacters: false),
+              parts.scheme != nil, let host = parts.host, !host.isEmpty, parts.url != nil else {
+            return "无效地址"
+        }
+        parts.user = nil
+        parts.password = nil
+        parts.query = nil
+        parts.fragment = nil
+        return parts.string ?? "无效地址"
+    }
+
     private static let fallback = "上游服务未提供可显示的错误摘要"
 
     static func httpSummary(_ body: String, apiKey: String = "", transcript: String = "") -> String {

@@ -11,7 +11,7 @@ public enum ASRError: Error, LocalizedError {
         case .missingAPIKey(let env):
             return "未配置百炼 ASR API Key（请在 ~/.config/echo/config.json 填写 asr.apiKey 或设置环境变量 \(env)）"
         case .invalidEndpoint(let url):
-            return "无效的 ASR WebSocket 地址：\(ErrorSanitizer.redact(url))"
+            return "无效的 ASR WebSocket 地址：\(ErrorSanitizer.endpointSummary(url))"
         case .serverError(let code, let message):
             if let code, !code.isEmpty {
                 return "ASR 服务端报错 [\(code)]：\(message)"
@@ -31,6 +31,7 @@ public enum RealtimeServerEvent: Equatable, Sendable {
     case completed(transcript: String)
     case sessionFinished
     case serverError(code: String?, message: String)
+    case protocolError(String)
     case ignored(type: String)
 }
 
@@ -38,9 +39,9 @@ public enum RealtimeEventParser {
     public static func parse(jsonString: String) -> RealtimeServerEvent {
         guard let data = jsonString.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = obj["type"] as? String
+              let type = obj["type"] as? String, !type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
-            return .ignored(type: "unparseable")
+            return .protocolError("无效的 JSON 或缺少事件类型")
         }
 
         switch type {
@@ -50,14 +51,15 @@ public enum RealtimeEventParser {
         case "session.updated":
             return .sessionUpdated
         case "conversation.item.input_audio_transcription.text":
-            let text = (obj["text"] as? String) ?? ""
-            let stash = (obj["stash"] as? String) ?? ""
-            return .partialText(text: text, stash: stash)
+            guard let text = obj["text"] as? String, obj["stash"] == nil || obj["stash"] is String else {
+                return .protocolError("无效的实时文本")
+            }
+            return .partialText(text: text, stash: obj["stash"] as? String ?? "")
         case "conversation.item.input_audio_transcription.delta":
-            let delta = (obj["delta"] as? String) ?? ""
+            guard let delta = obj["delta"] as? String else { return .protocolError("缺少增量文本") }
             return .deltaText(delta: delta)
         case "conversation.item.input_audio_transcription.completed":
-            let transcript = (obj["transcript"] as? String) ?? ""
+            guard let transcript = obj["transcript"] as? String else { return .protocolError("缺少最终文本") }
             return .completed(transcript: transcript)
         case "session.finished":
             return .sessionFinished
@@ -147,9 +149,11 @@ public struct TranscriptAccumulator: Equatable, Sendable {
             currentText += delta
         case .completed(let transcript):
             let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty {
-                completedSegments.append(clean)
+            guard !clean.isEmpty else {
+                flushPartialAsSegment()
+                return
             }
+            completedSegments.append(clean)
             currentText = ""
             currentStash = ""
         default:
@@ -244,7 +248,7 @@ private final class URLSessionRealtimeWebSocketTask: RealtimeWebSocketTask {
             case .string(let text):
                 return text
             case .data(let data):
-                if let text = String(data: data, encoding: .utf8) { return text }
+                return String(data: data, encoding: .utf8) ?? "" // Invalid UTF-8 must also flag the session.
             @unknown default:
                 continue
             }
@@ -352,7 +356,7 @@ public actor DashScopeRealtimeASR {
         guard let url = URL(string: config.endpoint, encodingInvalidCharacters: false),
               ["ws", "wss"].contains(url.scheme?.lowercased() ?? ""),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
-            throw ASRError.invalidEndpoint(config.endpoint)
+            throw ASRError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.endpoint))
         }
 
         accumulator = TranscriptAccumulator()
@@ -539,6 +543,10 @@ public actor DashScopeRealtimeASR {
             )
             onLog?("<- ASR server error")
             finishConnection()
+        case .protocolError:
+            // Keep listening for valid text. A later session.finished cannot certify silence.
+            encounteredTransportError = true
+            onLog?("<- ASR protocol error")
         case .ignored:
             break
         }

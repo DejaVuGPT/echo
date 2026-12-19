@@ -11,7 +11,7 @@ public enum PolishError: Error, LocalizedError {
         case .missingAPIKey(let env):
             return "未配置润色 LLM API Key（请在 ~/.config/echo/config.json 填写 llm.apiKey 或设置环境变量 \(env)）"
         case .invalidEndpoint(let url):
-            return "无效的 LLM 接口地址：\(ErrorSanitizer.redact(url))"
+            return "无效的 LLM 接口地址：\(ErrorSanitizer.endpointSummary(url))"
         case .httpError(let status, let body):
             return "润色接口返回 HTTP \(status)：\(ErrorSanitizer.httpSummary(body))"
         case .emptyResponse:
@@ -685,7 +685,7 @@ public final class OpenAICompatiblePolisher: Sendable {
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil else {
-            throw PolishError.invalidEndpoint(config.baseUrl)
+            throw PolishError.invalidEndpoint(ErrorSanitizer.endpointSummary(config.baseUrl))
         }
 
         let chunks = TranscriptChunker.split(

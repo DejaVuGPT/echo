@@ -1,12 +1,7 @@
 import AppKit
 import ApplicationServices
+import EchoCore
 import Foundation
-
-enum PasteOutcome {
-    case pasted
-    case pasteFailed
-    case copiedOnlyNeedsAccessibility
-}
 
 /// Safely pastes text into the currently focused app by backing up and restoring NSPasteboard contents.
 @MainActor
@@ -39,7 +34,7 @@ enum ClipboardPaster {
         return pb.setString(text, forType: .string)
     }
 
-    static func paste(_ text: String, restoreDelayMs: Int = 150) -> PasteOutcome {
+    static func paste(_ text: String, expectedPID: pid_t, restoreDelayMs: Int = 150) -> PasteOutcome {
         guard isAccessibilityTrusted(prompt: false) else {
             return copyToClipboard(text) ? .copiedOnlyNeedsAccessibility : .pasteFailed
         }
@@ -67,17 +62,29 @@ enum ClipboardPaster {
         restoreGeneration &+= 1
         let generation = restoreGeneration
         pendingRestore = nil
-        let cleared = pb.clearContents()
-        guard pb.writeObjects([transientItem]) else {
-            if pb.changeCount == cleared { restore(original, to: pb) }
-            return .pasteFailed
-        }
-        pendingRestore = (pb.changeCount, original)
-
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        let cleared = pb.clearContents()
+        // Snapshot providers may have blocked for a long time. Check after snapshot and again
+        // after the write. An ordinary copy invalidates any outstanding transient restore.
+        let outcome = PasteGuard.commit(
+            expectedPID: expectedPID,
+            frontmostPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+            write: {
+                guard pb.writeObjects([transientItem]) else {
+                    if pb.changeCount == cleared { restore(original, to: pb) }
+                    return false
+                }
+                pendingRestore = (pb.changeCount, original)
+                return true
+            },
+            post: {
+                keyDown.post(tap: .cghidEventTap)
+                keyUp.post(tap: .cghidEventTap)
+            },
+            copy: { copyToClipboard(text) }
+        )
+        guard outcome == .pasted else { return outcome }
 
         let delay = max(80, restoreDelayMs)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) {

@@ -134,11 +134,14 @@ extension TestRunner {
 
         await runTest("realtimeSparseAndUnknownEvents") {
             let cases: [(String, RealtimeServerEvent)] = [
-                ("{", .ignored(type: "unparseable")),
+                ("{", .protocolError("无效的 JSON 或缺少事件类型")),
+                ("{}", .protocolError("无效的 JSON 或缺少事件类型")),
+                (#"{"type":" "}"#, .protocolError("无效的 JSON 或缺少事件类型")),
                 (#"{"type":"new.event"}"#, .ignored(type: "new.event")),
-                (#"{"type":"conversation.item.input_audio_transcription.text"}"#, .partialText(text: "", stash: "")),
-                (#"{"type":"conversation.item.input_audio_transcription.delta","delta":null}"#, .deltaText(delta: "")),
-                (#"{"type":"conversation.item.input_audio_transcription.completed"}"#, .completed(transcript: "")),
+                (#"{"type":"conversation.item.input_audio_transcription.text"}"#, .protocolError("无效的实时文本")),
+                (#"{"type":"conversation.item.input_audio_transcription.delta","delta":null}"#, .protocolError("缺少增量文本")),
+                (#"{"type":"conversation.item.input_audio_transcription.completed"}"#, .protocolError("缺少最终文本")),
+                (#"{"type":"conversation.item.input_audio_transcription.completed","transcript":23}"#, .protocolError("缺少最终文本")),
                 (#"{"type":"conversation.item.input_audio_transcription.failed"}"#,
                  .serverError(code: nil, message: "转写失败")),
                 (#"{"type":"conversation.item.input_audio_transcription.failed","error":{"code":"bad","message":"audio"}}"#,
@@ -154,6 +157,60 @@ extension TestRunner {
                 acc.apply(event)
                 try expect(acc.completedSegments == ["已确认"] && acc.liveText == "已确认",
                            "sparse event changed the confirmed transcript")
+            }
+        }
+
+        await runTest("emptyCompletionPreservesPartialAndStashExactlyOnce") {
+            var acc = TranscriptAccumulator()
+            acc.apply(.partialText(text: "前半", stash: "后半"))
+            acc.apply(.completed(transcript: " \n "))
+            acc.flushPartialAsSegment()
+            try expect(acc.completedSegments == ["前半后半"] && acc.liveText == "前半后半",
+                       "blank completion lost or duplicated provisional text")
+            try expect(acc.currentText.isEmpty && acc.currentStash.isEmpty, "stale partial left behind")
+        }
+
+        await runTest("malformedASRBeforeFinishedCannotCertifySilence") {
+            for (malformed, hasPartial) in [
+                (#"{"type":"conversation.item.input_audio_transcription.completed"}"#, true),
+                ("{broken", true), ("{}", false)
+            ] {
+                let dir = root.appendingPathComponent(UUID().uuidString)
+                let store = HistoryStore(fileURL: dir.appendingPathComponent("entries.jsonl"),
+                                         recordingsDir: dir.appendingPathComponent("recordings"), keepRecordings: 0)
+                let socket = TestSocket { socket, frame in
+                    if frame == .update { socket.emit("session.updated") }
+                    if frame == .finish {
+                        if hasPartial {
+                            socket.inject(#"{"type":"conversation.item.input_audio_transcription.text","text":"已有","stash":"内容"}"#)
+                        }
+                        socket.inject(malformed)
+                        socket.emit("session.finished")
+                    }
+                }
+                let client = SocketPlan(socket).client()
+                let pipe = RecordingPipeline(config: EchoConfig(), historyStore: store,
+                    asrFactory: { _, _, _, _ in client },
+                    polisherFactory: { _, _ in { _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
+                try await pipe.start(activeApp: nil)
+                let pcm = Data([4, 0])
+                await pipe.appendAudio(pcm)
+                do {
+                    let result = try await pipe.finishAndPolish(skipPolish: true)
+                    try expect(hasPartial && result?.entry.asrWarning != nil, "malformed ASR accepted as normal")
+                } catch {
+                    try expect(!hasPartial && error.localizedDescription.contains("录音已留底"), "wrong protocol failure")
+                }
+                let asr = try await client.finish(waitTimeoutSeconds: 1)
+                try expect(asr.encounteredTransportError && asr.serverConfirmedFinish, "protocol fault erased by finish")
+                try expect(asr.transcript == (hasPartial ? "已有内容" : ""), "provisional transcript lost")
+                guard let entry = store.recent().first, let path = entry.audioPath else {
+                    throw TestFailure(description: "protocol error misclassified as silence")
+                }
+                try expect(entry.rawText == asr.transcript && entry.status == (hasPartial ? .completed : .asrFailed),
+                           "wrong persisted protocol outcome")
+                try expect(path.contains("/recordings/pending/") && (try AudioFormat.readPCM16(from: URL(fileURLWithPath: path))) == pcm,
+                           "malformed message discarded the only WAV")
             }
         }
 
@@ -476,7 +533,7 @@ extension TestRunner {
                     try expect(!error.localizedDescription.isEmpty, "empty configuration diagnostic")
                     switch error {
                     case .missingAPIKey(let key): try expect(key == config.apiKeyEnv, "missing environment hint")
-                    case .invalidEndpoint(let endpoint): try expect(endpoint == config.endpoint, "missing endpoint")
+                    case .invalidEndpoint(let endpoint): try expect(endpoint == ErrorSanitizer.endpointSummary(config.endpoint), "unsafe endpoint")
                     default: throw TestFailure(description: "unexpected config error")
                     }
                 }

@@ -85,10 +85,11 @@ def replay(cli: Path, src: Path, fast: bool, config: bytes, vocab: bytes) -> tup
             ffmpeg = FFMPEG_BIN if os.path.exists(FFMPEG_BIN) else "ffmpeg"
             subprocess.run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(src), "-ar", "16000",
                             "-ac", "1", "-c:a", "pcm_s16le", str(audio)], check=True, capture_output=True)
-        cmd = [str(cli), "replay"]
+        # Save structured results only inside this sample's private ECHO_CONFIG_DIR.
+        cmd = [str(cli), "replay", "--save-history"]
         if fast:
             cmd.append("--fast")
-        cmd.append(str(audio.resolve()))
+        cmd.append(str(audio))
         proc = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, ECHO_CONFIG_DIR=tmp))
         # Read structured results instead of parsing transcript contents or reporting raw service errors.
         history = root / "history" / "entries.jsonl"
@@ -98,22 +99,40 @@ def replay(cli: Path, src: Path, fast: bool, config: bytes, vocab: bytes) -> tup
 
 def load_samples(samples_dir: Path, manifest: Path | None) -> list[dict]:
     if manifest is None:
-        return [{"index": i, "path": p} for i, p in enumerate(sorted(
-            p for p in samples_dir.iterdir() if p.is_file() and p.suffix.lower() in FORMATS
+        return [{"index": i, "name": p.name} for i, p in enumerate(sorted(
+            p for p in samples_dir.iterdir() if p.suffix.lower() in FORMATS
         ), 1)]
     data = json.loads(manifest.read_text(encoding="utf-8"))
     rows = data if isinstance(data, list) else data["samples"]
-    items = []
-    for i, row in enumerate(rows, 1):
-        name = row.get("audio_filename") or row.get("filename") or ""
-        audio = samples_dir / name
-        if not audio.is_file() and row.get("id"):
-            candidates = (samples_dir / f"{row['id']}{ext}" for ext in FORMATS)
-            audio = next((p for p in candidates if p.is_file()), audio)
-        # Keep missing files in the denominator instead of silently dropping their manifest rows.
-        items.append({"index": i, "path": audio, "duration": row.get("duration"),
-                      "typeless_text": (row.get("refined_text") or "").strip()})
-    return items
+    return [
+        {"index": i, "name": row.get("audio_filename") or row.get("filename") or "",
+         "id": row.get("id"), "duration": row.get("duration"),
+         "typeless_text": (row.get("refined_text") or "").strip()}
+        for i, row in enumerate(rows, 1)
+    ]
+
+
+class RejectedSample(ValueError):
+    pass
+
+
+def resolve_sample(samples_root: Path, item: dict) -> Path:
+    # Check each candidate before testing existence. A rejected name must never fall
+    # through to a different file via the manifest ID.
+    names = [item["name"]] if item["name"] else []
+    if item.get("id"):
+        names.extend(f"{item['id']}{ext}" for ext in FORMATS)
+    for name in names:
+        try:
+            audio = samples_root / name
+            resolved = audio.resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RejectedSample from exc
+        if Path(name).is_absolute() or not resolved.is_relative_to(samples_root):
+            raise RejectedSample
+        if resolved.is_file():
+            return resolved
+    raise FileNotFoundError
 
 
 def write_report(path: Path, lines: list[str]) -> None:
@@ -144,7 +163,8 @@ def main() -> int:
     manifest = Path(args.manifest).expanduser() if args.manifest else next(
         (p for p in (samples_dir.parent / "samples.json", samples_dir / "samples.json") if p.is_file()), None
     )
-    items = load_samples(samples_dir, manifest)
+    samples_root = samples_dir.resolve()
+    items = load_samples(samples_root, manifest)
     if args.only:
         wanted = {int(x) for x in args.only.split(",")}
         items = [it for it in items if it["index"] in wanted]
@@ -159,21 +179,27 @@ def main() -> int:
     details = []
     latencies = {"asrLatencyMs": [], "polishLatencyMs": []}
     for item in items:
-        src = item["path"]
         start = time.monotonic()
+        name = "样本文件"
+        reason = ""
         try:
+            src = resolve_sample(samples_root, item)
+            name = src.name
             outcome, entry = replay(cli, src, not args.realtime, config, vocab)
+        except RejectedSample:
+            outcome, entry = "ASR 失败", {}
+            reason = "（路径越界拒绝：样本必须位于指定目录内）"
         except (OSError, subprocess.CalledProcessError, ValueError):
             outcome, entry = "ASR 失败", {}
         wall_ms = int((time.monotonic() - start) * 1000)
         counts[outcome] += 1
-        print(f"[{item['index']}] {src.name}: {outcome}", flush=True)
+        print(f"[{item['index']}] {name}: {outcome}{reason}", flush=True)
         for field, values in latencies.items():
             if isinstance(entry.get(field), int):
                 values.append(entry[field])
         duration = item.get("duration")
         dur_str = f"{duration:.1f}s" if isinstance(duration, (int, float)) else "-"
-        details.extend([f"## 样本 {item['index']}：{src.name}（时长 {dur_str}）", "", f"- 状态：{outcome}",
+        details.extend([f"## 样本 {item['index']}：{name}（时长 {dur_str}）", "", f"- 状态：{outcome}{reason}",
                         f"- 耗时：ASR 收尾 {entry.get('asrLatencyMs', '-')} ms / 润色 {entry.get('polishLatencyMs', '-')} ms / 总计 {wall_ms} ms"])
         if item.get("typeless_text"):
             details.append(f"- Typeless 原结果：{item['typeless_text']}")

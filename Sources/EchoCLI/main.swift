@@ -47,8 +47,9 @@ struct EchoCLI {
         用法：
           echo-cli doctor                                 只读检查配置、词表与 API Key 就绪状态
           echo-cli polish [--app <名称>] <待润色文本>      单测 DeepSeek / Ollama Cloud 润色效果与延迟
-          echo-cli replay [--fast] [--no-polish] [--verbose] [--no-history] <audio.wav|pcm>
-                                                          回放 16kHz 单声道音频；--no-history 仅使用临时历史与录音目录
+          echo-cli replay [--fast] [--no-polish] [--verbose] [--save-history | --no-history] <audio.wav|pcm>
+                                                          回放 16kHz 单声道音频，默认隔离历史与录音（同 --no-history）
+                                                          --save-history 才写入所选配置目录
           echo-cli history                                查看最近转写历史记录
         """)
     }
@@ -63,10 +64,10 @@ struct EchoCLI {
         print("配置文件：\(EchoPaths.configFile.path)")
         if saved == nil { print("尚未创建，将使用默认配置") }
         print("词表文件：\(config.resolvedVocabURL.path)（词条 \(vocab.terms.count) 个，纠错映射 \(vocab.mappings.count) 条）")
-        print("ASR 节点：\(config.asr.endpoint)")
+        print("ASR 节点：\(ErrorSanitizer.endpointSummary(config.asr.endpoint))")
         print("ASR Key：\(asrKey.isEmpty ? "未配置（请填 config.json asr.apiKey 或环境变量 \(config.asr.apiKeyEnv)）" : "已配置（长度 \(asrKey.count)）")")
         let effortDisplay = config.llm.reasoningEffort.isEmpty ? "default" : config.llm.reasoningEffort
-        print("LLM 节点：\(config.llm.baseUrl) · 模型 \(config.llm.model) · 推理档位=\(effortDisplay)")
+        print("LLM 节点：\(ErrorSanitizer.endpointSummary(config.llm.baseUrl)) · 模型 \(config.llm.model) · 推理档位=\(effortDisplay)")
         print("LLM Key：\(llmKey.isEmpty ? "未配置（请填 config.json llm.apiKey 或环境变量 \(config.llm.apiKeyEnv)）" : "已配置（长度 \(llmKey.count)）")")
         print("全局热键：\(try NormalizedHotkey(config.hotkey).displayName)")
     }
@@ -104,7 +105,7 @@ struct EchoCLI {
         var fast = false
         var noPolish = false
         var verbose = false
-        var noHistory = false
+        var saveHistory = false
         var audioPath: String?
 
         for arg in args {
@@ -112,7 +113,8 @@ struct EchoCLI {
             case "--fast": fast = true
             case "--no-polish": noPolish = true
             case "--verbose": verbose = true
-            case "--no-history": noHistory = true
+            case "--save-history": saveHistory = true
+            case "--no-history": break // Explicit alias for the isolated default.
             default:
                 guard !arg.hasPrefix("--") else { usageError("未知选项：\(arg)") }
                 guard audioPath == nil else { usageError("只能指定一个音频文件") }
@@ -122,7 +124,10 @@ struct EchoCLI {
 
         guard let audioPath, !audioPath.isEmpty else { usageError("请指定 16kHz 单声道 16-bit WAV 或 PCM 文件路径") }
 
-        let config = try noHistory ? (ConfigLoader.readIfPresent() ?? EchoConfig()) : ConfigLoader.load()
+        if saveHistory && args.contains("--no-history") {
+            usageError("--save-history 与 --no-history 不能同时指定")
+        }
+        let config = try saveHistory ? ConfigLoader.load() : (ConfigLoader.readIfPresent() ?? EchoConfig())
         guard !config.asr.resolvedAPIKey().isEmpty else {
             throw ASRError.missingAPIKey(config.asr.apiKeyEnv)
         }
@@ -132,7 +137,7 @@ struct EchoCLI {
         print(String(format: "音频：%@（%.2f 秒，%d 字节）", url.lastPathComponent, durationSec, pcm.count))
 
         let fm = FileManager.default
-        let temp = noHistory ? fm.temporaryDirectory.appendingPathComponent("echo-replay-\(UUID().uuidString)") : nil
+        let temp = saveHistory ? nil : fm.temporaryDirectory.appendingPathComponent("echo-replay-\(UUID().uuidString)")
         if let temp {
             try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         }

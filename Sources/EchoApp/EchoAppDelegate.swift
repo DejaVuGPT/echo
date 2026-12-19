@@ -395,7 +395,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let outcome = ClipboardPaster.paste(completion.textToOutput, restoreDelayMs: config.pasteRestoreDelayMs)
+        let outcome = ClipboardPaster.paste(completion.textToOutput, expectedPID: targetPID,
+                                            restoreDelayMs: config.pasteRestoreDelayMs)
         switch outcome {
         case .pasted:
             if let warning {
@@ -408,6 +409,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .pasteFailed:
             showPasteFailure()
+        case .copiedDueToAppSwitch:
+            overlay.showToast("前台应用已变化或无法确认，已复制（Cmd+V 粘贴）" + (warning.map { "。\($0)" } ?? ""),
+                              isError: warning != nil, duration: 2.8)
         case .copiedOnlyNeedsAccessibility:
             overlay.showToast("已复制到剪贴板（请授予辅助功能以自动粘贴）", isError: true, duration: 3.2)
         }

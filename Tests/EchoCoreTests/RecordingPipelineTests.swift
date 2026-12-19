@@ -85,13 +85,34 @@ private struct RecordingFixture: Sendable {
         return saved
     }
 
+    var pending: URL { recordings.appendingPathComponent("pending", isDirectory: true) }
+
     func wavs() throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(at: recordings, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "wav" }
+        try [recordings, pending].flatMap {
+            try FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "wav" }
+        }
+    }
+
+    func completeAfterRestart(protecting old: URL, expected: Data) async throws {
+        let restarted = HistoryStore(fileURL: file, recordingsDir: recordings, limit: 1, keepRecordings: 0)
+        let next = RecordingPipeline(config: config, historyStore: restarted,
+                                     asrFactory: { _, _, _, _ in TestASR() },
+                                     polisherFactory: { _, _ in { raw, _, _, _ in PolishResult(text: raw, latencyMs: 0) } })
+        try await record(next)
+        let result = try await next.finishAndPolish()
+        try expect(result?.entry.status == .completed, "next session did not commit")
+        try expect(old.deletingLastPathComponent().standardizedFileURL.path == pending.standardizedFileURL.path,
+                   "recovery recording escaped pending")
+        try expect(try wavs().count == 1 && AudioFormat.readPCM16(from: old) == expected,
+                   "restart pruned or modified pending audio instead of the clean completion")
     }
 
     func verifyAudio(_ entry: HistoryEntry) throws {
         guard let path = entry.audioPath else { throw TestFailure(description: "missing WAV path") }
+        if entry.status != .completed || entry.asrWarning != nil {
+            try expect(path == pending.appendingPathComponent(entry.id + ".wav").path, "draft outside pending")
+        }
         try expect(try AudioFormat.readPCM16(from: URL(fileURLWithPath: path)) == pcm, "lost recorded audio")
     }
 }
@@ -229,8 +250,10 @@ extension TestRunner {
             try pipe.flushActiveWAVForTermination()
             try expect(try AudioFormat.readPCM16(from: wav) == f.pcm + tail, "termination lost the final PCM")
             try pipe.flushActiveWAVForTermination()
+            let attrs = try FileManager.default.attributesOfItem(atPath: f.pending.path)
+            try expect(attrs[.posixPermissions] as? Int == 0o700, "pending directory must be private")
+            try await f.completeAfterRestart(protecting: wav, expected: f.pcm + tail)
             await pipe.cancel(keepingAudio: true)
-            try f.store.upsert(HistoryEntry(rawText: "next"))
             try expect(try AudioFormat.readPCM16(from: wav) == f.pcm + tail, "cleanup deleted terminated WAV")
         }
 
@@ -442,9 +465,8 @@ extension TestRunner {
             try expect(error.localizedDescription.contains("历史写入失败") && !called.isSet, "polished unsaved transcript")
             try expect(f.store.recent().isEmpty, "failed save published an entry")
             try FileManager.default.removeItem(at: f.file)
-            try f.store.upsert(HistoryEntry(rawText: "next"))
             guard let wav = try f.wavs().first else { throw TestFailure(description: "unsaved WAV deleted") }
-            try expect(try AudioFormat.readPCM16(from: wav) == f.pcm, "unsaved WAV not readable")
+            try await f.completeAfterRestart(protecting: wav, expected: f.pcm)
         }
 
         await runTest("pipelineCompletionSaveFailureIsNotPolishFailure") {
@@ -508,6 +530,76 @@ extension TestRunner {
             try expect(try f.wavs().isEmpty, "completed audio ignored zero retention")
         }
 
+        await runTest("retrySkippedPreservesExistingSuccess") {
+            for llm in [LLMConfig(enabled: false), LLMConfig(minCharsToPolish: 100)] {
+                var f = try RecordingFixture(root)
+                f.config.llm = llm
+                let original = HistoryEntry(rawText: "口述原文测试", polishedText: "原有成功稿", polishLatencyMs: 120, status: .completed)
+                try f.store.upsert(original)
+                let before = try Data(contentsOf: f.file)
+                let returned = try await RecordingPipeline.retryPolish(entry: original, config: f.config, historyStore: f.store)
+                try expect(returned == original && returned.status == .completed, "skipped retry returned raw instead of success")
+                try expect(try Data(contentsOf: f.file) == before, "skipped retry rewrote history")
+            }
+        }
+
+        await runTest("retryLateFailureCancellationOrSuccessCannotReplaceNewerResult") {
+            for outcome in ["cancel", "fail", "success"] {
+                let f = try RecordingFixture(root, keep: 1)
+                let failed = f.pipeline { _, _, _, _ in throw URLError(.timedOut) }
+                try await f.record(failed)
+                _ = try await failed.finishAndPolish()
+                let draft = try f.diskEntry()
+                try f.verifyAudio(draft)
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let task = Task {
+                    try await RecordingPipeline.retryPolish(entry: draft, config: f.config, historyStore: f.store,
+                        polisherFactory: { _, _ in { _, _, _, _ in
+                            await gate.wait()
+                            if outcome == "fail" { throw URLError(.timedOut) }
+                            return PolishResult(text: "过期重试", latencyMs: 20)
+                        } })
+                }
+                try await eventually("retry A never suspended") { await gate.waiting }
+                if outcome == "cancel" { task.cancel() }
+                let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
+                let winner = try await RecordingPipeline.retryPolish(entry: draft, config: f.config, historyStore: other,
+                    polisherFactory: { _, _ in { _, _, _, _ in PolishResult(text: "成功稿 B", latencyMs: 4) } })
+                try expect(winner.audioPath == f.recordings.appendingPathComponent(draft.id + ".wav").path,
+                           "successful retry did not promote WAV")
+                try f.verifyAudio(winner)
+                let before = try Data(contentsOf: f.file)
+                await gate.open()
+                if outcome == "success" {
+                    let late = try await task.value
+                    try expect(late.preferredText == winner.preferredText, "stale result returned to caller")
+                } else {
+                    let error = try await expectedFailure { try await task.value }
+                    try expect((error is CancellationError) == (outcome == "cancel"), "wrong late retry error")
+                }
+                try expect(try Data(contentsOf: f.file) == before, "late retry overwrote B")
+                try expect(try f.diskEntry().preferredText == "成功稿 B", "new successful text lost")
+            }
+        }
+
+        await runTest("retryCannotReviveEvictedDraftOrDowngradeNewSuccess") {
+            let f = try RecordingFixture(root)
+            let existing = HistoryEntry(rawText: "原文", polishedText: "较早的整理稿", status: .completed)
+            try f.store.upsert(existing)
+            let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings, limit: 1)
+            let fresh = try await RecordingPipeline.retryPolish(entry: existing, config: f.config, historyStore: other,
+                polisherFactory: { _, _ in { _, _, _, _ in PolishResult(text: "新整理稿", latencyMs: 13) } })
+            let stale = try await f.pipeline().retryPolish(entry: existing)
+            try expect(fresh.preferredText == "新整理稿" && stale.preferredText == fresh.preferredText,
+                       "stale success overwrote newer completed entry")
+            let next = HistoryEntry(rawText: "替代旧记录")
+            try other.upsert(next)
+            let error = try await expectedFailure { try await f.pipeline().retryPolish(entry: existing) }
+            try expect((error as? CocoaError)?.code == .fileNoSuchFile, "retry silently resurrected evicted history")
+            try expect(try f.diskEntry().id == next.id, "stale retry displaced a newer entry")
+        }
+
         await runTest("retryPolishIgnoresLateSuccessAfterCancellation") {
             let f = try RecordingFixture(root)
             let original = HistoryEntry(rawText: "原文", polishedText: "原有整理稿", status: .completed)
@@ -550,7 +642,9 @@ extension TestRunner {
                     let updated = try f.diskEntry()
                     try expect(updated.polishedText == previous && updated.preferredText == original.preferredText,
                                "lost preferred text")
-                    try expect(updated.status == (previous == nil ? .polishFailed : .completed), "wrong retry status")
+                    let expected: HistoryStatus = previous == nil && !cancelled ? .polishFailed : original.status
+                    try expect(updated.status == expected, "wrong retry status")
+                    if cancelled { try expect(updated.errorMessage == nil, "cancellation rewrote failure") }
                 }
             }
         }

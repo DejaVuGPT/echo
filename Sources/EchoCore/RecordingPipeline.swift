@@ -165,14 +165,18 @@ public actor RecordingPipeline {
         self.currentEntryID = UUID().uuidString
         self.startedAt = Date()
 
-        let audioURL = recordingsDirectory.appendingPathComponent("\(currentEntryID).wav")
-        historyStore.registerActiveAudioPath(audioURL.path)
+        let pending = recordingsDirectory.appendingPathComponent("pending", isDirectory: true)
         do {
-            try activeWAV.open(audioURL)
+            let fm = FileManager.default
+            try fm.createDirectory(at: pending, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let fd = open(pending.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+            defer { close(fd) }
+            guard fchmod(fd, 0o700) == 0 else { throw CocoaError(.fileWriteNoPermission) }
         } catch {
-            historyStore.unregisterActiveAudioPath(audioURL.path)
-            throw error
+            throw AudioError.ioFailed("无法准备录音留底目录：\(error.localizedDescription)")
         }
+        try activeWAV.open(pending.appendingPathComponent("\(currentEntryID).wav"))
 
         let asr = asrFactory(config.asr, vocab.asrCorpusText(), onLiveText, onLog)
         asrClient = asr
@@ -233,13 +237,12 @@ public actor RecordingPipeline {
         } catch {
             onLog?("取消录音时清理失败：\(error.localizedDescription)")
         }
-        if keepingAudio { historyStore.protectUnsavedAudioPath(writer.url.path) }
-        historyStore.unregisterActiveAudioPath(writer.url.path)
         await asr?.cancel()
     }
 
-    private func persist(_ entry: HistoryEntry) throws {
-        do { try historyStore.upsert(entry) }
+    @discardableResult
+    private func persist(_ entry: HistoryEntry) throws -> HistoryEntry {
+        do { return try historyStore.commit(entry) }
         catch { throw PipelineFailure.history(error) }
     }
 
@@ -260,7 +263,6 @@ public actor RecordingPipeline {
         audioFeed = nil
         let audioPath = writer.url.path
         defer {
-            historyStore.unregisterActiveAudioPath(audioPath)
             sender = nil
             asrClient = nil
         }
@@ -290,7 +292,6 @@ public actor RecordingPipeline {
         } catch {
             await cleanup.cancel(asr)
             if Task.isCancelled || error is CancellationError {
-                historyStore.protectUnsavedAudioPath(audioPath)
                 throw CancellationError()
             }
             let description = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -366,11 +367,9 @@ public actor RecordingPipeline {
         entry.polishedText = polished.text
         entry.polishLatencyMs = polished.skipped ? nil : polished.latencyMs
         entry.status = .completed
-        // The persisted rawSaved entry protects the file until the completed commit succeeds.
-        historyStore.unregisterActiveAudioPath(audioPath)
-        try persist(entry)
+        entry = try persist(entry)
         return PipelineCompletion(
-            entry: entry, textToOutput: polished.text, usedRawFallback: false, chunkCount: polished.chunkCount
+            entry: entry, textToOutput: entry.preferredText, usedRawFallback: false, chunkCount: polished.chunkCount
         )
     }
 
@@ -420,20 +419,19 @@ public actor RecordingPipeline {
             result = try await polish(entry.rawText, entry.activeApp, recentHistory, onProgress)
             try Task.checkCancellation()
         } catch {
-            let cancelled = Task.isCancelled || error is CancellationError
-            if (entry.polishedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if !entry.hasPolishedText {
                 updated.status = .polishFailed
-                updated.errorMessage = cancelled ? "已取消重新润色" : error.localizedDescription
-                try historyStore.upsert(updated)
+                updated.errorMessage = error.localizedDescription
+                try historyStore.commit(updated, replacing: entry)
             }
-            if cancelled { throw CancellationError() }
             throw error
         }
+        if result.skipped && entry.hasPolishedText { return entry }
         updated.polishedText = result.text
         updated.polishLatencyMs = result.latencyMs
         updated.status = .completed
         updated.errorMessage = entry.asrWarning
-        try historyStore.upsert(updated)
-        return updated
+        return try historyStore.commit(updated, replacing: entry)
     }
 }
