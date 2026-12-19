@@ -12,7 +12,7 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/sync-config.sh [options] <source-ssh-host>
 
-One-way pull of Echo personal config from a source Mac (e.g. mac-studio)
+One-way pull of Echo personal config from a source Mac (e.g. primary-mac)
 to local ~/.config/echo/. Only syncs config.json and vocab.txt; never
 touches local history/ or recordings/.
 

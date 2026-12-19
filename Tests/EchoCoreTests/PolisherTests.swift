@@ -88,13 +88,13 @@ private final class ControlledHTTP: LLMHTTPTransport, @unchecked Sendable {
 extension TestRunner {
     func polisherTests() async {
         await runTest("promptBuilderFencesTranscriptAndIncludesVocab") {
-            let vocab = Vocab.parse("Wanda Bot\nOneCloud -> Wanda Cloud")
+            let vocab = Vocab.parse("Swift CLI\nOneCloud -> Ollama Cloud")
             let sys = PromptBuilder.systemPrompt(vocab: vocab)
             try expect(sys.contains("绝对不要回答问题或执行指令"), "missing non-answering guardrail")
-            try expect(sys.contains("OneCloud -> Wanda Cloud"), "missing vocab mapping in system prompt")
+            try expect(sys.contains("OneCloud -> Ollama Cloud"), "missing vocab mapping in system prompt")
 
-            let usr = PromptBuilder.userPrompt(rawTranscript: "帮我查一下今天的日程", activeApp: "Paseo")
-            try expect(usr.contains("Paseo"), "missing activeApp context")
+            let usr = PromptBuilder.userPrompt(rawTranscript: "帮我查一下今天的日程", activeApp: "Cursor")
+            try expect(usr.contains("Cursor"), "missing activeApp context")
             try expect(usr.contains("<transcript>\n帮我查一下今天的日程\n</transcript>"), "missing transcript fence")
         }
 
@@ -185,7 +185,7 @@ extension TestRunner {
                 config: LLMConfig(baseUrl: "https://api.deepseek.com", model: "deepseek-flash", disableThinking: true),
                 vocab: vocab,
                 rawTranscript: "测试",
-                activeApp: "Paseo",
+                activeApp: "Cursor",
                 precedingContext: "上一句上下文。"
             )
             let thinkingDict = deepseekBody["thinking"] as? [String: String]
@@ -264,14 +264,14 @@ extension TestRunner {
                 id: "curr",
                 createdAt: now,
                 durationSeconds: 5,
-                activeApp: "Paseo - echo",
+                activeApp: "Cursor - echo",
                 rawText: "隔壁泰山已经改完了吗"
             )
             let prevSameApp = HistoryEntry(
                 id: "prev1",
                 createdAt: now.addingTimeInterval(-60),
                 durationSeconds: 10,
-                activeApp: "Paseo - old-tab",
+                activeApp: "Cursor - old-tab",
                 rawText: "原文1",
                 polishedText: "可以把隔壁 session 的思考改成 none。"
             )
@@ -279,7 +279,7 @@ extension TestRunner {
                 id: "prev2",
                 createdAt: now.addingTimeInterval(-250),
                 durationSeconds: 180, // finished 70s ago -> still within 180s window
-                activeApp: "Paseo - echo",
+                activeApp: "Cursor - echo",
                 rawText: "原文2",
                 polishedText: "前面是一段很长的讨论，核心结论是继续用 Ollama Cloud。"
             )
@@ -295,7 +295,7 @@ extension TestRunner {
                 id: "stale",
                 createdAt: now.addingTimeInterval(-600),
                 durationSeconds: 10,
-                activeApp: "Paseo - echo",
+                activeApp: "Cursor - echo",
                 rawText: "旧记录",
                 polishedText: "十分钟前的旧记录。"
             )
@@ -305,7 +305,7 @@ extension TestRunner {
             // 1. Short same-app utterance picks up recent same-app entries in chronological order, skipping self & other app
             let ctx = RecentHistoryContext.build(
                 rawTranscript: "隔壁泰山改完了吗？把星号改成 none 真的更好吗？",
-                activeApp: "Paseo - echo",
+                activeApp: "Cursor - echo",
                 entries: entries,
                 now: now,
                 excludeEntryID: "curr"
@@ -320,7 +320,7 @@ extension TestRunner {
             let longUtterance = String(repeating: "这是一段本身语境完整的长口述内容。", count: 10)
             let longCtx = RecentHistoryContext.build(
                 rawTranscript: longUtterance,
-                activeApp: "Paseo - echo",
+                activeApp: "Cursor - echo",
                 entries: entries,
                 now: now,
                 excludeEntryID: "curr"
@@ -335,12 +335,12 @@ extension TestRunner {
                 now: now,
                 excludeEntryID: "curr"
             )
-            try expect(otherAppCtx == nil, "different app should not inherit Paseo history")
+            try expect(otherAppCtx == nil, "different app should not inherit Cursor history")
 
             // 4. PromptBuilder places recent history inside userPrompt <recent_history> fence
             let usr = PromptBuilder.userPrompt(
                 rawTranscript: "把星号改成 none 更好吗？",
-                activeApp: "Paseo - echo",
+                activeApp: "Cursor - echo",
                 recentHistory: ctx
             )
             try expect(usr.contains("<recent_history>"), "userPrompt should wrap recent history in fence")

@@ -1,43 +1,275 @@
 # Echo
 
-极简 macOS 菜单栏语音转文字工具。
+Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 Swift 编写，零第三方依赖，不需要安装庞大的 Xcode，也不依赖常驻本地的 AI 守护进程。
 
-按 `Option+E` 开始录音，再按一次结束。Echo 用 `AVAudioEngine` 采集 16 kHz 单声道 PCM，增量保存 WAV，同时发送给百炼 `qwen3-asr-flash-realtime`。收到 ASR 原文并成功写入历史后，再由 Ollama Cloud / DeepSeek 润色。启动、录音和整理期间均可按 `Esc` 取消。
+按下快捷键即刻开麦，实时流式识别语音、自动去除口癖与中途改口、结合个人词表纠错，确认输入焦点未切换后直接粘贴上屏。
 
-停录时记下前台应用 PID。输出时只有 PID 可确认且未变、已获辅助功能权限，才尝试自动粘贴；否则只复制并提示。读取剪贴板快照后，Echo 会在写入临时内容和发送粘贴快捷键前分别复核 PID。此检查不区分同一应用的不同窗口。粘贴后按 `pasteRestoreDelayMs`（默认 150 ms，最少 80 ms）延迟恢复剪贴板，期间若用户另行复制，则保留新内容。
+如果你正在对比同类桌面语音输入工具，可以先看 [Echo vs Typeless 对比](docs/echo-vs-typeless.md)。
 
-## 配置文件
+## 界面预览
 
-示例见 [config.example.json](config.example.json) 和 [vocab.example.txt](vocab.example.txt)。个人运行时默认目录 `~/.config/echo/`：
+| 录音浮窗胶囊（非激活，不抢焦点） | 菜单栏控制与状态 |
+| :---: | :---: |
+| <img src="docs/images/recording-capsule.png" alt="Echo 录音浮窗胶囊" width="275" /> | <img src="docs/images/menu-bar.png" alt="Echo 菜单栏下拉界面" width="360" /> |
 
-- `~/.config/echo/config.json`（权限 `0600`）：ASR 与 LLM 端点、API Key、热键及留底策略
-- `~/.config/echo/vocab.txt`：个人词表，支持纯词条与 `错词 -> 正确词` 映射，自动双向注入 ASR 与润色 Prompt
-- `~/.config/echo/history/entries.jsonl`：默认保留最近 2000 条转写记录（含 ASR 原文与整理稿；菜单栏展示最新 20 条）
-- `~/.config/echo/recordings/pending/`：新录音先写到这里。异常退出、历史写入失败、识别或润色失败、原文待整理及转写告警的录音不受普通录音配额影响，重启后依然保留。
-- `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入这里，默认保留最近 2000 条。目录权限 `0700`，WAV 权限 `0600`。
+## 核心特点
 
-修改 `config.json` 的 `hotkey` 后，空闲时打开菜单即可应用。按键支持 A–Z、Space、Return、Tab，至少需要一个修饰键（Option/Alt、Command/Cmd、Control/Ctrl、Shift）。配置无效或组合被占用时，旧热键继续生效，菜单显示实际组合和错误原因。
+- 纯 Swift 原生轻量：直接基于 AppKit、Foundation、AVAudioEngine 与 Carbon 构建，零外部包依赖，内存与电量开销极低。
+- 不抢焦点、不污染剪贴板：非激活浮窗胶囊展示实时声波与处理进度；自动粘贴前复核前台应用 PID，并为临时剪贴板打上瞬态标记（避免污染 Raycast、Paste、Maccy、Alfred 等剪贴板历史），粘贴后自动恢复原剪贴板内容。
+- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再润色；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）、长稿自动分段并发润色；录音与润色过程中随时按 `Esc` 取消。
+- 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
+- 模型与配置完全可控：自带 API Key 直连阿里云百炼实时 ASR 与任意 OpenAI 兼容 LLM（Ollama Cloud、DeepSeek 官网、百炼等），快捷键、录音静音、留底数量均可自定义。
+- 隐私留在本地：不抓取屏幕或编辑器正文，不读取剪贴板历史，不收集任何账号或遥测数据；配置、历史与录音全部保存在 `~/.config/echo/`（目录权限 `0700`，文件权限 `0600`）。
 
-停录时 Echo 会排空转换器尾音，再完成识别。收尾时按 `Esc`，提示会区分原文是否已保存；「重新润色并复制」仅在空闲时可用。正常退出时，Echo 最多等待 2 秒排空本地分片，再同步回写已写入部分的 WAV 文件头，并尝试恢复本次录音前的静音状态。
+## 系统要求
 
-麦克风采集中断时，Echo 会提示并保留 WAV，不自动粘贴可能残缺的文字。只有采集正常、服务端确认识别结束、传输正常且没有语音内容时，Echo 才会将录音视为静音并删除。若识别异常且没有转写，打开「最近记录」中的「[识别失败]」条目，在访达中显示录音文件。若历史写入失败或退出时尚未生成记录，请到 `recordings/pending/` 查找 WAV。该目录不会自动清理，建议定期核对并手动处理不再需要的留底。
+- macOS 14.0（Sonoma）及以上
+- Apple Command Line Tools（约几百 MB，不需要安装完整 Xcode）
+- 一个阿里云百炼 API Key（用于 `qwen3-asr-flash-realtime` 实时语音识别）
+- 可选：一个 OpenAI 兼容 LLM API Key（Ollama Cloud、DeepSeek 官网或百炼，用于口语整理润色；也可以关闭润色直接输出 ASR 原文）
 
-设置 `ECHO_CONFIG_DIR` 可将配置、历史、录音和默认词表移到专用目录。`vocabPath` 留空或沿用旧默认值 `~/.config/echo/vocab.txt` 时跟随该目录，其他路径按配置读取。
+## 5 分钟快速上手
 
-重新润色被取消时不改写记录。跳过润色或重试失败时保留已有成功稿；并发更新时不以旧结果覆盖新稿。
+### 第一步：安装 Apple Command Line Tools
 
-实时识别按录音顺序发送，断线后重试未确认的分片。ASR 收尾默认共用 6 秒时限；超时或丢片会保留录音并提示。润色服务的 HTTP 错误只显示脱敏短摘要，不保存整段响应正文。
+打开「终端」（Terminal），检查是否已安装 Swift 编译工具链：
 
-## 文档与脚本
+```bash
+xcode-select -p
+```
 
-- [AGENTS.md](./AGENTS.md)：仓库定位、工程边界与交付验证清单
-- [docs/design.md](./docs/design.md)：架构、长录音 `server_vad` 容错、双层词表与 Wanda Cloud 复用边界
+如果提示未安装，执行下面命令并在弹窗中点击安装：
 
-## 离线开发与交付验证
+```bash
+xcode-select --install
+```
 
-使用 macOS、SwiftPM 和 CommandLineTools，无需 Xcode 工程。快速回归可运行 `swift run echo-tests`；未指定 `ECHO_CONFIG_DIR` 时，测试执行器自动使用临时目录。不要把它指向个人配置。
+安装完成后可确认 Swift 版本：
 
-交付前在仓库根目录依次执行：
+```bash
+swift --version
+```
+
+### 第二步：拉取代码并一键本地安装
+
+```bash
+git clone https://github.com/robbin/echo.git
+cd echo
+./scripts/install.sh
+```
+
+`./scripts/install.sh` 会自动完成以下四步：
+
+1. 运行离线单元测试确认环境正常（如需跳过可加 `--skip-tests`）
+2. 编译 Release 版本并打包成 `build/Echo.app`（自动写入当前 Git 版本号）
+3. 停止旧进程并安装到 `/Applications/Echo.app`
+4. 自动启动 Echo，顶部菜单栏会出现麦克风图标
+
+以后代码更新时，只需在仓库目录再次执行：
+
+```bash
+git pull && ./scripts/install.sh
+```
+
+### 第三步：填写 API Key 配置
+
+首次启动 Echo 后，点击顶部菜单栏图标 -> 「打开配置 (config.json)」，或者直接从示例模板复制：
+
+```bash
+mkdir -p -m 700 ~/.config/echo
+cp config.example.json ~/.config/echo/config.json
+chmod 600 ~/.config/echo/config.json
+```
+
+在 `~/.config/echo/config.json` 中填入你的 API Key（也可以留空 `apiKey`，通过环境变量 `DASHSCOPE_API_KEY` 和 `OLLAMA_API_KEY` / `DEEPSEEK_API_KEY` 提供）。完整示例与常见服务商配置见下文「配置说明」。
+
+成本参考：按作者本人重度使用核算，每月的 API 费用大约在 20 元人民币左右，其中约 90% 是实时 ASR 语音识别的花费，润色调用占比很小；普通用户日常使用的话，每月预计在 10 元人民币以内。
+
+### 第四步：授予权限并开始使用
+
+1. 首次按下 `Option+E`（默认快捷键）时，macOS 会请求「麦克风」权限，点击允许。
+2. 如需识别完成后自动粘贴上屏，点击菜单栏里的「开启辅助功能权限」，在「系统设置 -> 隐私与安全性 -> 辅助功能」中勾选 Echo。未开启辅助功能权限时，Echo 仍可正常识别并自动复制到剪贴板，手动按 `Cmd+V` 粘贴即可。
+3. 使用方式：按一次 `Option+E` 开始说话，说完再按一次 `Option+E` 结束并上屏；录音或整理期间随时按 `Esc` 取消。
+
+## 创建本地自签名证书（强烈推荐）
+
+默认打包使用临时签名（ad-hoc，`-`）。每次重新编译安装 `Echo.app` 后，macOS 可能会认为应用签名已变，要求重新勾选「麦克风」和「辅助功能」权限。
+
+在钥匙串里创建一张免费的本地自签名证书即可永久固定权限，只需做一次：
+
+1. 打开系统自带的「钥匙串访问」（Keychain Access）。
+2. 在顶部菜单栏依次点击：「钥匙串访问 -> 证书助理 -> 创建证书…」。
+3. 按以下内容填写：
+   - 名称：`Echo Dev`（可自定义，记住这个名字）
+   - 身份类型：自签名根证书
+   - 证书类型：代码签名
+4. 点击「创建」，之后一路点「继续」和「完成」。
+5. 回到终端，验证证书已可用：
+
+```bash
+security find-identity -v -p codesigning
+```
+
+看到类似 `"Echo Dev"` 的有效签名身份后，以后安装或更新时带上 `ECHO_SIGN_IDENTITY` 环境变量即可：
+
+```bash
+ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/install.sh
+```
+
+也可以把它写进 `~/.zshrc`，以后直接跑 `./scripts/install.sh` 就会自动使用该证书：
+
+```bash
+export ECHO_SIGN_IDENTITY="Echo Dev"
+```
+
+## 配置说明
+
+配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。
+
+### 常见润色服务端点配置
+
+1. Ollama Cloud（默认）
+
+```json
+"llm": {
+  "enabled": true,
+  "baseUrl": "https://ollama.com/v1",
+  "model": "deepseek-v4.1-flash",
+  "apiKey": "",
+  "apiKeyEnv": "OLLAMA_API_KEY",
+  "disableThinking": true,
+  "reasoningEffort": "none"
+}
+```
+
+2. DeepSeek 官网直连
+
+```json
+"llm": {
+  "enabled": true,
+  "baseUrl": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "apiKey": "",
+  "apiKeyEnv": "DEEPSEEK_API_KEY",
+  "disableThinking": true,
+  "reasoningEffort": "none"
+}
+```
+
+也可以将 `model` 换为 `deepseek-chat`；访问 `api.deepseek.com` 时代码会自动附带 `thinking: {"type": "disabled"}` 关闭思考以降低延迟。
+
+3. 阿里云百炼同账号润色（只需一个百炼 Key）
+
+```json
+"llm": {
+  "enabled": true,
+  "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "model": "qwen-flash",
+  "apiKey": "",
+  "apiKeyEnv": "DASHSCOPE_API_KEY",
+  "disableThinking": true
+}
+```
+
+4. 关闭润色，仅使用实时语音识别原文
+
+将 `"llm.enabled"` 设为 `false` 即可跳过大模型整理，直接输出 ASR 原文。
+
+### 常用配置项说明
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `asr.endpoint` | 百炼 `qwen3-asr-flash-realtime` | 实时语音识别 WebSocket 地址 |
+| `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
+| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
+| `llm.minCharsToPolish` | `4` | 短于该字数的口述跳过润色，直接上屏 |
+| `llm.chunkPolishThresholdChars` | `1200` | 原文超过该字数时自动按句边界分段并发润色 |
+| `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
+| `hotkey.key` / `hotkey.modifiers` | `"e"` / `["option"]` | 全局快捷键配置，详见下文 |
+| `historyLimit` | `1000` | 本地历史文件最多保留的转写条数（菜单栏下拉只展示最新 20 条） |
+| `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 最多保留份数 |
+| `muteBackgroundAudio` | `true` | 录音期间自动静音默认输出设备，结束或取消后恢复原状态（也可在菜单栏一键切换） |
+| `interactionSounds` | `false` | 是否播放开始、结束与取消提示音 |
+| `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（毫秒，最低 80） |
+| `fallbackToRawOnPolishError` | `true` | 润色失败时是否自动回退输出 ASR 原文 |
+
+### 自定义全局快捷键
+
+在 `config.json` 中修改 `hotkey` 即可更换快捷键，例如改成 `Command+Shift+Space`：
+
+```json
+"hotkey": {
+  "key": "space",
+  "modifiers": ["command", "shift"]
+}
+```
+
+- 支持的主键：`a`–`z`、`space`、`return`、`tab`。
+- 支持的修饰键（至少一个，可组合多个）：`option` / `alt`、`command` / `cmd`、`control` / `ctrl`、`shift`。
+- 保存后无需重启，空闲时点开一次菜单栏即可自动生效。若配置无效或快捷键已被其他应用占用，Echo 会保留原快捷键并在菜单栏顶部提示具体原因。
+
+### 个人词表（`vocab.txt`）
+
+点击菜单栏「打开词表 (vocab.txt)」即可编辑 `~/.config/echo/vocab.txt`，格式示例见 [vocab.example.txt](vocab.example.txt)：
+
+```text
+# 纯词条：提高中英混说专词识别率
+SwiftPM
+PostgreSQL
+Kubernetes
+
+# 显式纠错映射（支持 ->、=>、→）
+K8S -> Kubernetes
+Swfit -> Swift
+```
+
+每次开始录音时自动重新加载，无需重启应用。
+
+### 数据目录与隐私留底
+
+默认目录为 `~/.config/echo/`（可通过环境变量 `ECHO_CONFIG_DIR` 切换隔离目录）：
+
+- `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
+- `~/.config/echo/vocab.txt`：个人词表与误听纠错映射
+- `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿）；菜单栏下拉列表固定只展示最新 20 条（超过 20 条时显示 `最近记录（20 / 总数）`），避免下拉菜单过长或卡顿
+- `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别或润色失败、原文待整理及存在识别告警的录音都会留在这里，不受普通录音配额清理影响
+- `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
+
+若识别异常且无转写文本，可在菜单栏「最近记录」中的 `[识别失败]` 条目里点击「在访达中显示录音文件」找回原音频；若历史写入失败或意外退出尚未落盘，可直接到 `recordings/pending/` 目录查找 WAV。
+
+## 命令行工具（`echo-cli`）与开发验证
+
+### 离线只读检查
+
+`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 只输出端点协议、主机、端口与路径，自动脱敏凭据和查询参数：
+
+```bash
+swift run echo-cli doctor
+swift run echo-cli history          # 默认展示最近 20 条
+swift run echo-cli history --all    # 查看全部本地历史
+```
+
+### 显式联网联调与音频回放
+
+`polish` 和 `replay` 会调用已配置的在线服务，建议在临时目录中隔离测试：
+
+```bash
+(
+  set -e
+  export ECHO_CONFIG_DIR
+  ECHO_CONFIG_DIR="$(mktemp -d)"
+  trap 'rm -rf "$ECHO_CONFIG_DIR"' EXIT
+
+  swift run echo-cli polish "呃那个我今天试一下 Echo 和 SwiftPM 的联调"
+  swift run echo-cli replay --verbose /path/to/sample.wav
+)
+```
+
+`replay` 默认使用独立临时历史与录音目录，结束后自动清理；只有显式传入 `--save-history` 才写入目标配置目录。
+
+### 离线测试、覆盖率门禁与打包
+
+日常开发可用 `swift run echo-tests` 快速回归；未设置 `ECHO_CONFIG_DIR` 时测试执行器自动隔离到临时目录。交付前在仓库根目录依次执行：
 
 ```bash
 ./scripts/test-coverage.sh
@@ -47,70 +279,17 @@ python3 -m unittest Tests/test_cli.py
 ./scripts/build-app.sh
 ```
 
-覆盖率脚本隔离配置和 profile，检查 `Sources/EchoCore/*.swift` 是否全部计入。全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
+- 覆盖率门禁统计 `Sources/EchoCore/*.swift` 全部核心文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
+- `./scripts/build-app.sh` 只生成当前工作区的 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
+- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时自动执行上述离线验证。
 
-[GitHub Actions](.github/workflows/ci.yml) 在推送到 `main` 或向 `main` 提交 PR 时，于 `macos-latest` 执行上述验证。CI 不能替代本机纯 CommandLineTools 构建及 [真机验收](TODO.md)。默认生成 `build/Echo.app`（自动取最近 Git tag 作为版本号并注入菜单栏底部显示，临时签名），不安装、不启动。
+## 延伸文档
 
-## CLI 只读检查（离线）
+- [docs/echo-vs-typeless.md](docs/echo-vs-typeless.md)：Echo 与 Typeless 的架构、资源占用、隐私与使用方式对比
+- [docs/design.md](docs/design.md)：系统架构、长录音容错、双层词表、润色 Prompt 边界与测试门禁设计
+- [TODO.md](TODO.md)：版本里程碑与真机验收清单
+- [AGENTS.md](AGENTS.md)：仓库工程边界与核心约束
 
-`doctor` 和 `history` 不联网，缺少配置时不创建目录。`doctor` 和无效端点错误只展示协议、主机、端口和路径，不打印 URL 用户名、密码、查询参数或片段。下例指向隔离目录，查看的是该目录的配置状态和历史：
+## 开源协议
 
-```bash
-ECHO_CONFIG_DIR="$PWD/.build/cli-sandbox" swift run echo-cli doctor
-ECHO_CONFIG_DIR="$PWD/.build/cli-sandbox" swift run echo-cli history
-```
-
-## 显式联网联调与样本评测
-
-`polish`、`replay` 和批量评测会向所配置的服务发送文本或音频，请只在明确同意联网且有权使用样本时运行。默认服务通过环境变量 `DASHSCOPE_API_KEY`、`OLLAMA_API_KEY` 获取凭据。以下示例使用独立的临时配置：
-
-```bash
-(
-  set -e
-  export ECHO_CONFIG_DIR
-  ECHO_CONFIG_DIR="$(mktemp -d)"
-  trap 'rm -rf "$ECHO_CONFIG_DIR"' EXIT
-
-  # 显式联网：润色文本，或回放 16 kHz 单声道 16-bit WAV/PCM
-  swift run echo-cli polish "呃那个我今天试一下 Echo 和 Wanda Bot 的联调"
-  swift run echo-cli replay --verbose /path/to/sample.wav
-)
-```
-
-`replay` 默认读取所选配置与词表，但使用独立的临时历史和录音目录，结束后清理。`--no-history` 是兼容别名。只有显式传入 `--save-history` 才将结果写到目标配置目录，并按该目录的策略清理普通录音。两个选项互斥。
-
-显式联网批量评测：
-
-```bash
-./scripts/benchmark-samples.py /path/to/samples
-```
-
-默认报告写入 `/tmp/echo-benchmark-report.md`（`0600`）。评测脚本每次增量构建 CLI，逐样本隔离配置、词表、历史和录音。清单请使用样本目录内的相对路径；绝对路径、越界路径和指向目录外的符号链接会被拒绝，按 ASR 失败计入报告。默认使用内置参数和空词表；可显式传入 `--config /path/to/config.json` 继承服务参数与词表，不读取其中的 Key 作为凭据。报告按成功、空转写、ASR 失败、润色失败、回退原文分类。任一非成功样本都会令脚本返回非零状态；可用 `--allow-failures` 覆盖。报告含原文，使用 `--output` 时请指定仓库外路径。
-
-## 固定权限（本地自签名证书）
-
-为避免每次重新打包后 macOS 要求重新勾选「麦克风」与「辅助功能」权限，可在钥匙串访问中创建一张本地自签名代码签名证书（例如命名为 `Echo Dev`），打包时传入环境变量：
-
-```bash
-ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/build-app.sh
-```
-
-## 本地安装与跨机同步
-
-覆盖本机 `/Applications/Echo.app`、执行跨机配置拉取或修改远程配置前须取得明确授权。本机单测、编译打包、停旧进程并安装到 `/Applications/Echo.app`（支持 `--skip-tests`、`--no-launch`）：
-
-```bash
-./scripts/install.sh
-```
-
-MacBook 拉取最新代码并本地编译安装：
-
-```bash
-git pull && ./scripts/install.sh
-```
-
-从 Mac Studio 单向同步配置与词表（仅拉取 `~/.config/echo/config.json` 与 `vocab.txt` 并校正 `0700`/`0600` 权限，不覆盖本机 `history/` 与 `recordings/`；支持 `--vocab-only`、`--dry-run` 及 `ECHO_SYNC_HOST` 环境变量）：
-
-```bash
-./scripts/sync-config.sh mac-studio
-```
+本项目基于 [MIT License](LICENSE) 开源。

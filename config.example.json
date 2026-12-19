@@ -28,8 +28,8 @@
     "modifiers": ["option"]
   },
   "vocabPath": "~/.config/echo/vocab.txt",
-  "historyLimit": 2000,
-  "keepAudioRecordings": 2000,
+  "historyLimit": 1000,
+  "keepAudioRecordings": 1000,
   "pasteRestoreDelayMs": 150,
   "fallbackToRawOnPolishError": true,
   "interactionSounds": false,

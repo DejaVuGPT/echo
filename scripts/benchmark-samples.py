@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay Typeless samples through a freshly built echo-cli, one private store per sample."""
+"""Replay local audio samples through a freshly built echo-cli, one private store per sample."""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def load_samples(samples_dir: Path, manifest: Path | None) -> list[dict]:
     return [
         {"index": i, "name": row.get("audio_filename") or row.get("filename") or "",
          "id": row.get("id"), "duration": row.get("duration"),
-         "typeless_text": (row.get("refined_text") or "").strip()}
+         "reference_text": (row.get("reference_text") or row.get("refined_text") or "").strip()}
         for i, row in enumerate(rows, 1)
     ]
 
@@ -146,8 +146,8 @@ def write_report(path: Path, lines: list[str]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark Echo against Typeless samples (DASHSCOPE_API_KEY / OLLAMA_API_KEY)")
-    parser.add_argument("samples_dir", nargs="?", default="~/Sync/Typeless/samples")
+    parser = argparse.ArgumentParser(description="Benchmark Echo against local audio samples (DASHSCOPE_API_KEY / OLLAMA_API_KEY)")
+    parser.add_argument("samples_dir", help="Directory containing audio samples (and optional samples.json)")
     parser.add_argument("--manifest", help="Optional samples.json path")
     parser.add_argument("--config", help="Opt in to model/endpoint settings and vocab snapshot from config.json; keys come from environment only")
     parser.add_argument("--output", default="/tmp/echo-benchmark-report.md", help="Private Markdown report (default: %(default)s)")
@@ -201,15 +201,15 @@ def main() -> int:
         dur_str = f"{duration:.1f}s" if isinstance(duration, (int, float)) else "-"
         details.extend([f"## 样本 {item['index']}：{name}（时长 {dur_str}）", "", f"- 状态：{outcome}{reason}",
                         f"- 耗时：ASR 收尾 {entry.get('asrLatencyMs', '-')} ms / 润色 {entry.get('polishLatencyMs', '-')} ms / 总计 {wall_ms} ms"])
-        if item.get("typeless_text"):
-            details.append(f"- Typeless 原结果：{item['typeless_text']}")
+        if item.get("reference_text"):
+            details.append(f"- 参考结果：{item['reference_text']}")
         details.extend([f"- Echo ASR 原文：{entry.get('rawText') or '(空)'}",
                         f"- Echo 润色稿：{entry.get('polishedText') or '(空)'}", ""])
 
     summary = " / ".join(f"{name} {counts[name]}" for name in OUTCOMES)
     averages = [sum(times) // len(times) if times else "-" for times in latencies.values()]
     output = Path(args.output).expanduser()
-    write_report(output, ["# Echo vs Typeless 样本录音评测报告", "", f"样本目录：`{samples_dir}`，共 {len(items)} 条。",
+    write_report(output, ["# Echo 样本录音评测报告", "", f"样本目录：`{samples_dir}`，共 {len(items)} 条。",
                           "", summary, "", f"平均延迟：ASR 收尾 {averages[0]} ms，润色 {averages[1]} ms。", "", *details])
     print(f"{summary}\nReport written to: {output}")
     return 0 if args.allow_failures or counts["成功"] == len(items) else 1

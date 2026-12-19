@@ -22,20 +22,20 @@ extension TestRunner {
             # comment
             // slash comment
             Echo
-            Wanda Bot
+            Swift CLI
             echo
-            Wander Bot -> Wanda Bot
-            AntiGravity => Antigravity
-            i link → iLink
+            Swfit CLI -> Swift CLI
+            Type Script => TypeScript
+            git hub → GitHub
             """
             let vocab = Vocab.parse(raw)
-            try expect(vocab.terms == ["Echo", "Wanda Bot", "Antigravity", "iLink"], "unexpected terms: \(vocab.terms)")
+            try expect(vocab.terms == ["Echo", "Swift CLI", "TypeScript", "GitHub"], "unexpected terms: \(vocab.terms)")
             try expect(vocab.mappings.count == 3, "expected 3 mappings")
-            try expect(vocab.mappings[0] == VocabMapping(wrong: "Wander Bot", right: "Wanda Bot"), "mapping mismatch")
-            try expect(vocab.asrCorpusText() == "Echo, Wanda Bot, Antigravity, iLink", "corpus mismatch")
-            try expect(vocab.asrCorpusText(maxChars: 15) == "Echo, Wanda Bot", "corpus maxChars cap failed")
+            try expect(vocab.mappings[0] == VocabMapping(wrong: "Swfit CLI", right: "Swift CLI"), "mapping mismatch")
+            try expect(vocab.asrCorpusText() == "Echo, Swift CLI, TypeScript, GitHub", "corpus mismatch")
+            try expect(vocab.asrCorpusText(maxChars: 15) == "Echo, Swift CLI", "corpus maxChars cap failed")
             try expect(vocab.asrCorpusText(maxChars: 14) == "Echo", "truncated a multi-word term")
-            try expect(vocab.llmPromptSection().contains("Wander Bot -> Wanda Bot"), "llm prompt missing mapping")
+            try expect(vocab.llmPromptSection().contains("Swfit CLI -> Swift CLI"), "llm prompt missing mapping")
         }
 
         await runTest("hotkeyPhysicalEqualityAndDisplay") {
@@ -179,8 +179,8 @@ extension TestRunner {
             try expect(decoded.llm.chunkTargetChars == 850, "chunkTargetChars default mismatch")
             try expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
             let freshDefaults = EchoConfig()
-            try expect(freshDefaults.historyLimit == 2000, "default historyLimit should be 2000")
-            try expect(freshDefaults.keepAudioRecordings == 2000, "default keepAudioRecordings should be 2000")
+            try expect(freshDefaults.historyLimit == 1000, "default historyLimit should be 1000")
+            try expect(freshDefaults.keepAudioRecordings == 1000, "default keepAudioRecordings should be 1000")
         }
 
         await runTest("vocabLoadExistingAndMissing") {

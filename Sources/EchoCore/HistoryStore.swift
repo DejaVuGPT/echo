@@ -100,8 +100,8 @@ public final class HistoryStore: @unchecked Sendable {
     public init(
         fileURL: URL = EchoPaths.historyFile,
         recordingsDir: URL = EchoPaths.recordingsDirectory,
-        limit: Int = 2000,
-        keepRecordings: Int = 2000
+        limit: Int = 1000,
+        keepRecordings: Int = 1000
     ) {
         self.fileURL = fileURL
         self.recordingsDir = recordingsDir

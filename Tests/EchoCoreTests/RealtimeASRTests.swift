@@ -101,7 +101,7 @@ extension TestRunner {
     func realtimeASRTests() async {
         await runTest("realtimeEventParsingAndAccumulator") {
             let cfg = ASRConfig()
-            let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: cfg, corpusText: "Echo, Wanda Bot")
+            let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: cfg, corpusText: "Echo, Swift CLI")
             try expect(updateJSON.contains("\"server_vad\""), "missing server_vad")
             try expect(updateJSON.contains("\"corpus\""), "missing corpus")
             try expect(!updateJSON.contains("\"language\""), "language should be omitted for mixed zh/en")
