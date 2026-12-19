@@ -917,6 +917,10 @@ public final class OpenAICompatiblePolisher: Sendable {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // OpenCode Go requires a session header for routing.
+        if let host = url.host?.lowercased(), host == "opencode.ai" || host.hasSuffix(".opencode.ai") {
+            request.setValue(UUID().uuidString, forHTTPHeaderField: "x-opencode-session")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
         let response = try await transport.stream(for: request)

@@ -50,6 +50,22 @@ private struct SeamHTTP: LLMHTTPTransport {
     }
 }
 
+private final class HeaderCapturingHTTP: LLMHTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var captured: [URLRequest] = []
+    var requests: [URLRequest] { lock.withLock { captured } }
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        lock.withLock { captured.append(request) }
+        let body = #"data: {"choices":[{"delta":{"content":"整理"}}]}"# + "\n\ndata: [DONE]\n\n"
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            continuation.yield(Data(body.utf8))
+            continuation.finish()
+        }
+        return LLMHTTPStream(statusCode: 200, contentType: "text/event-stream", chunks: chunks)
+    }
+}
+
 private final class ProgressLog: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [PolishProgress] = []
@@ -627,6 +643,29 @@ extension TestRunner {
             )
             let result = try await polisher.polish(rawTranscript: "离线测试文本")
             try expect(result.text == "整理🙂", "should stop at DONE and ignore later events")
+        }
+
+        await runTest("openCodeGoRequestsCarrySessionHeader") {
+            let http = HeaderCapturingHTTP()
+            let config = LLMConfig(
+                baseUrl: "https://opencode.ai/inference/go/openai/v1",
+                model: "deepseek-v4.1-flash",
+                apiKey: "fixture"
+            )
+            let result = try await OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
+                .polish(rawTranscript: "联调测试原文")
+            try expect(result.text == "整理", "OpenCode Go response lost")
+            let session = http.requests.first?.value(forHTTPHeaderField: "x-opencode-session")
+            try expect(UUID(uuidString: session ?? "") != nil, "OpenCode Go request missing session header")
+
+            for base in ["https://example.invalid/v1", "https://notopencode.ai/v1"] {
+                let other = HeaderCapturingHTTP()
+                _ = try await OpenAICompatiblePolisher(
+                    config: LLMConfig(baseUrl: base, apiKey: "fixture"), vocab: Vocab(), transport: other
+                ).polish(rawTranscript: "联调测试原文")
+                try expect(other.requests.first?.value(forHTTPHeaderField: "x-opencode-session") == nil,
+                           "session header leaked to \(base)")
+            }
         }
 
         await runTest("sseInterruptedBeforeDoneThrows") {
