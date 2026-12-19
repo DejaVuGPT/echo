@@ -37,7 +37,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let overlay = WaveformOverlayController()
     private let audioMuteController = AudioMuteController()
-    private var hotkeyManager: HotkeyManager?
+    private lazy var hotkeyManager = HotkeyManager { [weak self] in self?.toggleRecording() }
+    private var hotkeyError: String?
+    private var configError: String?
+    private var appliedConfigDate: Date?
 
     private var config: EchoConfig = EchoConfig()
     private let historyStore = HistoryStore()
@@ -51,7 +54,6 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         reloadConfig()
         setupStatusItem()
-        setupHotkey()
 
         if !ClipboardPaster.isAccessibilityTrusted(prompt: false) {
             overlay.showToast("Echo 已启动（请在系统设置授予辅助功能以自动粘贴）", isError: false, duration: 3.5)
@@ -63,7 +65,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let session = activeSession
         activeSession = nil
         session?.captureSession?.stop(drainTail: true)
-        session?.drained.wait()
+        let _ = session?.drained.wait(timeout: .now() + .seconds(2))
         do {
             try session?.pipeline.flushActiveWAVForTermination()
         } catch {
@@ -74,14 +76,20 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session?.contextTask?.cancel()
         session?.polishingTask?.cancel()
         if let pipe = session?.pipeline { Task { await pipe.cancel(keepingAudio: true) } }
-        hotkeyManager?.unregister()
+        hotkeyManager.unregister()
         if !audioMuteController.restoreIfNeeded() { NSLog("%@", Self.restoreWarning) }
     }
 
     @discardableResult
     private func reloadConfig() -> Bool {
         do {
+            let modified = configModificationDate
             config = try ConfigLoader.load()
+            configError = nil
+            if case .idle = state {
+                applyHotkey()
+                appliedConfigDate = modified
+            }
             historyStore.updateRetention(
                 limit: config.historyLimit,
                 keepRecordings: config.keepAudioRecordings
@@ -89,7 +97,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ensureDefaultVocabFile()
             return true
         } catch {
-            lastErrorText = "读取配置失败：\(error.localizedDescription)"
+            configError = "读取配置失败：\(error.localizedDescription)"
             return false
         }
     }
@@ -116,24 +124,36 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusBarAppearance()
     }
 
-    private func setupHotkey() {
-        hotkeyManager = HotkeyManager { [weak self] in self?.toggleRecording() }
-        let ok = hotkeyManager?.register(config: config.hotkey) ?? false
-        if !ok {
-            lastErrorText = "热键 \(hotkeyDisplayName()) 注册失败，可能被其他软件占用"
+    private var configModificationDate: Date? {
+        try? EchoPaths.configFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    private func refreshConfigIfNeeded() {
+        guard case .idle = state else { return }
+        if appliedConfigDate == nil || appliedConfigDate != configModificationDate || configError != nil || hotkeyError != nil {
+            reloadConfig()
+        }
+    }
+
+    private func applyHotkey() {
+        do {
+            let requested = try NormalizedHotkey(config.hotkey)
+            hotkeyError = hotkeyManager.register(requested) ? nil : "热键 \(requested.displayName) 注册失败，可能被其他软件占用"
+        } catch {
+            hotkeyError = error.localizedDescription
         }
     }
 
     private func hotkeyDisplayName() -> String {
-        let mods = config.hotkey.modifiers.map { $0.capitalized }.joined(separator: "+")
-        return "\(mods)+\(config.hotkey.key.uppercased())"
+        hotkeyManager.activeHotkey?.displayName ?? "未注册热键"
     }
 
     private func updateStatusBarAppearance() {
         guard let button = statusItem.button else { return }
         switch state {
         case .idle:
-            let symbol = lastErrorText == nil ? "waveform" : "exclamationmark.triangle"
+            let hasError = configError != nil || hotkeyError != nil || lastErrorText != nil
+            let symbol = hasError ? "exclamationmark.triangle" : "waveform"
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Echo")
             button.title = ""
         case .starting:
@@ -166,7 +186,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.cancelActiveSession()
         }
         overlay.model.onCancel = cancel
-        hotkeyManager?.registerCancelEscape(onCancel: cancel)
+        hotkeyManager.registerCancelEscape(onCancel: cancel)
         updateStatusBarAppearance()
     }
 
@@ -176,8 +196,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activeSession = nil
         state = .idle
         stopElapsedTimer()
-        hotkeyManager?.unregisterCancelEscape()
+        hotkeyManager.unregisterCancelEscape()
         overlay.model.onCancel = nil
+        refreshConfigIfNeeded()
         if session.restoreFailed {
             let warning = Self.restoreWarning
             lastErrorText = warning
@@ -201,7 +222,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func configurationReady() -> Bool {
         guard reloadConfig() else {
             updateStatusBarAppearance()
-            overlay.showToast(lastErrorText ?? "配置读取失败", isError: true, duration: 3.5)
+            overlay.showToast(configError ?? "配置读取失败", isError: true, duration: 3.5)
             return false
         }
         return true
@@ -368,10 +389,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let warning = completion.entry.asrWarning
         if let warning { lastErrorText = warning }
         let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if let targetPID, let currentPID, currentPID != targetPID {
-            ClipboardPaster.copyToClipboard(completion.textToOutput)
-            overlay.showToast(warning.map { "已复制。\($0)" } ?? "已切换窗口，整理稿已复制（Cmd+V 粘贴）",
-                              isError: warning != nil, duration: 2.8)
+        guard let targetPID, let currentPID, currentPID == targetPID else {
+            let reason = targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
+            copyText(completion.textToOutput, message: "\(reason)，已复制（Cmd+V 粘贴）", warning: warning)
             return
         }
 
@@ -386,9 +406,26 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 overlay.hide()
             }
+        case .pasteFailed:
+            showPasteFailure()
         case .copiedOnlyNeedsAccessibility:
             overlay.showToast("已复制到剪贴板（请授予辅助功能以自动粘贴）", isError: true, duration: 3.2)
         }
+    }
+
+    private func copyText(_ text: String, message: String, warning: String? = nil) {
+        guard ClipboardPaster.copyToClipboard(text) else {
+            showPasteFailure()
+            return
+        }
+        overlay.showToast(message + (warning.map { "。\($0)" } ?? ""), isError: warning != nil, duration: 2.8)
+    }
+
+    private func showPasteFailure() {
+        let message = "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
+        lastErrorText = message
+        overlay.showToast(message, isError: true, duration: 3.5)
+        updateStatusBarAppearance()
     }
 
     @objc private func stopFromMenu(_ sender: NSMenuItem) {
@@ -443,6 +480,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Menu Construction
 
     func menuWillOpen(_ menu: NSMenu) {
+        refreshConfigIfNeeded()
+        updateStatusBarAppearance()
         menu.removeAllItems()
 
         let statusTitle: String
@@ -464,7 +503,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         micItem.isEnabled = false
         menu.addItem(micItem)
 
-        if let err = lastErrorText {
+        for err in [configError, hotkeyError, lastErrorText].compactMap({ $0 }) {
             let errItem = NSMenuItem(title: "最近提示：\(String(err.prefix(48)))", action: nil, keyEquivalent: "")
             errItem.isEnabled = false
             menu.addItem(errItem)
@@ -598,14 +637,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func copyPreferredEntry(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? HistoryEntry else { return }
-        ClipboardPaster.copyToClipboard(entry.preferredText)
-        overlay.showToast("已复制到剪贴板", duration: 1.5)
+        copyText(entry.preferredText, message: "已复制到剪贴板")
     }
 
     @objc private func copyRawEntry(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? HistoryEntry else { return }
-        ClipboardPaster.copyToClipboard(entry.rawText)
-        overlay.showToast("已复制 ASR 原文", duration: 1.5)
+        copyText(entry.rawText, message: "已复制 ASR 原文")
     }
 
     @objc private func retryPolishEntry(_ sender: NSMenuItem) {
@@ -632,8 +669,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
-                ClipboardPaster.copyToClipboard(updated.preferredText)
-                self.overlay.showToast("重新润色完成并已复制", duration: 2.0)
+                self.copyText(updated.preferredText, message: "重新润色完成并已复制")
             } catch {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 self.lastErrorText = error.localizedDescription

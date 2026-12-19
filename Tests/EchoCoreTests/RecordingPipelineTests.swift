@@ -138,6 +138,21 @@ extension TestRunner {
             try expect(reopened.recent().first?.preferredText == "离线重试", "retry not saved")
         }
 
+        await runTest("pipelineDefaultsToHistoryStoreRecordingDirectory") {
+            let f = try RecordingFixture(root, keep: 1)
+            let pipe = RecordingPipeline(
+                config: f.config, historyStore: f.store,
+                asrFactory: { _, _, _, _ in TestASR() },
+                polisherFactory: { _, _ in { raw, _, _, _ in PolishResult(text: raw, latencyMs: 0) } }
+            )
+            try await f.record(pipe)
+            _ = try await pipe.finishAndPolish(skipPolish: true)
+            let saved = try f.diskEntry()
+            let wav = f.recordings.appendingPathComponent(saved.id + ".wav")
+            try expect(saved.audioPath == wav.path, "replay escaped its isolated store")
+            try f.verifyAudio(saved)
+        }
+
         await runTest("pipelineRetrySessionDoesNotStartRecording") {
             let f = try RecordingFixture(root)
             let started = Flag()

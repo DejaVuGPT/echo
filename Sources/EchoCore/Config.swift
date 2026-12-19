@@ -228,6 +228,15 @@ public enum EchoPaths {
 }
 
 public enum ConfigLoader {
+    /// Missing config is not an error. Never create directories, write defaults or repair permissions.
+    package static func readIfPresent(from url: URL = EchoPaths.configFile) throws -> EchoConfig? {
+        do {
+            return try JSONDecoder().decode(EchoConfig.self, from: Data(contentsOf: url))
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+
     public static func load(from url: URL = EchoPaths.configFile) throws -> EchoConfig {
         let fm = FileManager.default
         if url == EchoPaths.configFile {
@@ -235,14 +244,10 @@ public enum ConfigLoader {
         } else {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
-        if !fm.fileExists(atPath: url.path) {
-            let defaults = EchoConfig()
-            try save(defaults, to: url)
-            return defaults
-        }
-        let data = try Data(contentsOf: url)
-        let decoder = JSONDecoder()
-        return try decoder.decode(EchoConfig.self, from: data)
+        if let config = try readIfPresent(from: url) { return config }
+        let defaults = EchoConfig()
+        try save(defaults, to: url)
+        return defaults
     }
 
     public static func save(_ config: EchoConfig, to url: URL = EchoPaths.configFile) throws {

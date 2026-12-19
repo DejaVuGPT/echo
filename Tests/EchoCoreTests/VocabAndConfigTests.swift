@@ -37,6 +37,37 @@ extension TestRunner {
             try expect(vocab.llmPromptSection().contains("Wander Bot -> WandaBot"), "llm prompt missing mapping")
         }
 
+        await runTest("hotkeyPhysicalEqualityAndDisplay") {
+            let standard = try NormalizedHotkey(HotkeyConfig())
+            try expect(standard.key == .e && standard.modifiers == [.option], "default physical combination changed")
+            try expect(standard.displayName == "Option+E", "default display changed")
+            let first = try NormalizedHotkey(HotkeyConfig(key: "E", modifiers: ["ALT", "cmd", "Ctrl", "shift", "option"]))
+            let second = try NormalizedHotkey(HotkeyConfig(modifiers: ["Shift", "CONTROL", "Command", "Option"]))
+            try expect(first == second && first != standard, "expected alias/order insensitive equality")
+            try expect(first.displayName == "Control+Option+Shift+Command+E", "non-canonical display")
+            let space = try NormalizedHotkey(HotkeyConfig(key: "SPACE"))
+            try expect(space.key == .space && space != standard && space.displayName == "Option+Space", "incorrect physical key")
+            let other = try NormalizedHotkey(HotkeyConfig(key: "Return", modifiers: ["CMD", "command"]))
+            try expect(other.key == .return && other.modifiers == [.command], "alias was not deduplicated")
+        }
+
+        await runTest("hotkeyRejectsInvalidCombinations") {
+            let cases: [(HotkeyConfig, HotkeyValidationError)] = [
+                (HotkeyConfig(key: "invalid"), .invalidKey("invalid")),
+                (HotkeyConfig(modifiers: []), .missingModifiers),
+                (HotkeyConfig(modifiers: [""]), .unknownModifier("")),
+                (HotkeyConfig(modifiers: ["option", "bogus"]), .unknownModifier("bogus"))
+            ]
+            for (config, expected) in cases {
+                do {
+                    _ = try NormalizedHotkey(config)
+                    throw TestFailure(description: "accepted invalid shortcut")
+                } catch let error as HotkeyValidationError {
+                    try expect(error == expected, "wrong validation error")
+                }
+            }
+        }
+
         await runTest("configAPIKeyResolutionPrefersDirectOverEnv") {
             let asrDirect = ASRConfig(apiKey: "direct-key", apiKeyEnv: "TEST_ASR_KEY")
             try expect(asrDirect.resolvedAPIKey(environment: ["TEST_ASR_KEY": "env-key"]) == "direct-key", "direct key should win")
@@ -116,6 +147,27 @@ extension TestRunner {
                 for dir in dirs {
                     try expect(try permissions(dir) == 0o700, "existing directory permissions not repaired")
                 }
+            }
+        }
+
+        await runTest("configReadOnlyDoesNotBootstrapOrRepair") {
+            let dir = root.appendingPathComponent("readonly")
+            try withConfigDirectory(dir) {
+                let fm = FileManager.default
+                try expect(try ConfigLoader.readIfPresent() == nil, "missing config should be nil")
+                try expect(!fm.fileExists(atPath: dir.path), "read-only check created a directory")
+                try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+                try fm.setAttributes([.posixPermissions: 0o750], ofItemAtPath: dir.path)
+                let file = EchoPaths.configFile
+                try Data(#"{"historyLimit": 9}"#.utf8).write(to: file)
+                try expect(try ConfigLoader.readIfPresent()?.historyLimit == 9, "ignored existing config")
+                try expect(try permissions(dir) == 0o750, "read-only check repaired permissions")
+                try expect(try fm.contentsOfDirectory(atPath: dir.path) == ["config.json"], "created runtime dirs")
+                try Data("{".utf8).write(to: file)
+                do {
+                    _ = try ConfigLoader.readIfPresent()
+                    throw TestFailure(description: "malformed config treated as absent")
+                } catch is DecodingError {}
             }
         }
 

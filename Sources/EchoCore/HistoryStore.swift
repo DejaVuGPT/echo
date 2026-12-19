@@ -66,7 +66,7 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
 
 public final class HistoryStore: @unchecked Sendable {
     private let fileURL: URL
-    private let recordingsDir: URL
+    let recordingsDir: URL
     private var limit: Int
     private var keepRecordings: Int
     private var activeAudioPaths: Set<String> = []

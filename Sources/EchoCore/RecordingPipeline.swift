@@ -125,7 +125,7 @@ public actor RecordingPipeline {
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
         self.init(
-            config: config, historyStore: historyStore, recordingsDirectory: EchoPaths.recordingsDirectory,
+            config: config, historyStore: historyStore,
             onLiveText: onLiveText, onLog: onLog,
             asrFactory: { DashScopeRealtimeASR(config: $0, corpusText: $1, onUpdate: $2, onLog: $3) },
             polisherFactory: Self.defaultPolisherFactory
@@ -142,13 +142,13 @@ public actor RecordingPipeline {
     package init(
         config: EchoConfig,
         historyStore: HistoryStore,
-        recordingsDirectory: URL,
+        recordingsDirectory: URL? = nil,
         onLiveText: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
         asrFactory: @escaping ASRFactory,
         polisherFactory: @escaping PolisherFactory
     ) {
-        self.recordingsDirectory = recordingsDirectory
+        self.recordingsDirectory = recordingsDirectory ?? historyStore.recordingsDir
         self.asrFactory = asrFactory
         self.polisherFactory = polisherFactory
         self.config = config

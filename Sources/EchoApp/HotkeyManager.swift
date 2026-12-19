@@ -2,14 +2,60 @@ import Carbon
 import EchoCore
 import Foundation
 
-/// Global hotkey manager backed by Carbon `RegisterEventHotKey`.
-/// Cleanly intercepts Option+E (toggle) and temporary Escape (cancel during recording/polishing)
-/// without requiring Input Monitoring permission.
-final class HotkeyManager {
-    private static let toggleHotKeyID: UInt32 = 1
-    private static let cancelEscapeHotKeyID: UInt32 = 2
-    private static let signature = OSType(0x4543484F) // 'ECHO'
+private extension NormalizedHotkey {
+    var carbonKeyCode: UInt32 {
+        switch key {
+        case .a: return UInt32(kVK_ANSI_A)
+        case .b: return UInt32(kVK_ANSI_B)
+        case .c: return UInt32(kVK_ANSI_C)
+        case .d: return UInt32(kVK_ANSI_D)
+        case .e: return UInt32(kVK_ANSI_E)
+        case .f: return UInt32(kVK_ANSI_F)
+        case .g: return UInt32(kVK_ANSI_G)
+        case .h: return UInt32(kVK_ANSI_H)
+        case .i: return UInt32(kVK_ANSI_I)
+        case .j: return UInt32(kVK_ANSI_J)
+        case .k: return UInt32(kVK_ANSI_K)
+        case .l: return UInt32(kVK_ANSI_L)
+        case .m: return UInt32(kVK_ANSI_M)
+        case .n: return UInt32(kVK_ANSI_N)
+        case .o: return UInt32(kVK_ANSI_O)
+        case .p: return UInt32(kVK_ANSI_P)
+        case .q: return UInt32(kVK_ANSI_Q)
+        case .r: return UInt32(kVK_ANSI_R)
+        case .s: return UInt32(kVK_ANSI_S)
+        case .t: return UInt32(kVK_ANSI_T)
+        case .u: return UInt32(kVK_ANSI_U)
+        case .v: return UInt32(kVK_ANSI_V)
+        case .w: return UInt32(kVK_ANSI_W)
+        case .x: return UInt32(kVK_ANSI_X)
+        case .y: return UInt32(kVK_ANSI_Y)
+        case .z: return UInt32(kVK_ANSI_Z)
+        case .space: return UInt32(kVK_Space)
+        case .return: return UInt32(kVK_Return)
+        case .tab: return UInt32(kVK_Tab)
+        }
+    }
 
+    var carbonModifiers: UInt32 {
+        modifiers.reduce(into: UInt32(0)) { mask, modifier in
+            switch modifier {
+            case .control: mask |= UInt32(controlKey)
+            case .option: mask |= UInt32(optionKey)
+            case .shift: mask |= UInt32(shiftKey)
+            case .command: mask |= UInt32(cmdKey)
+            }
+        }
+    }
+}
+
+/// Carbon consumes the physical shortcut without requiring Input Monitoring permission.
+final class HotkeyManager {
+    private static let signature = OSType(0x4543484F) // 'ECHO'
+    private(set) var activeHotkey: NormalizedHotkey?
+    private var toggleID: UInt32 = 3
+    // Reserve 1 and 3 for toggle; each Esc registration gets its own Carbon event ID.
+    private var escapeID: UInt32 = 4
     private var toggleHotKeyRef: EventHotKeyRef?
     private var cancelHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
@@ -20,46 +66,39 @@ final class HotkeyManager {
         self.onTrigger = onTrigger
     }
 
-    @discardableResult
-    func register(config: HotkeyConfig) -> Bool {
-        unregisterToggle()
+    func register(_ hotkey: NormalizedHotkey) -> Bool {
+        if activeHotkey == hotkey { return true }
         guard ensureEventHandler() else { return false }
 
-        guard let keyCode = Self.keyCode(for: config.key) else {
+        let nextID: UInt32 = toggleID == 1 ? 3 : 1
+        let id = EventHotKeyID(signature: Self.signature, id: nextID)
+        var candidate: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            hotkey.carbonKeyCode, hotkey.carbonModifiers, id, GetApplicationEventTarget(), 0, &candidate
+        )
+        guard status == noErr, let candidate else { return false }
+        if let old = toggleHotKeyRef, UnregisterEventHotKey(old) != noErr {
+            UnregisterEventHotKey(candidate)
             return false
         }
-        let modifiers = Self.carbonModifiers(for: config.modifiers)
-
-        let hotKeyID = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
-        let regStatus = RegisterEventHotKey(
-            keyCode,
-            modifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &toggleHotKeyRef
-        )
-        return regStatus == noErr
+        toggleHotKeyRef = candidate
+        toggleID = nextID
+        activeHotkey = hotkey
+        return true
     }
 
-    /// Temporarily binds `Esc` to cancel an active recording or polishing session.
-    /// Always call `unregisterCancelEscape()` when returning to idle so normal apps keep `Esc`.
     @discardableResult
     func registerCancelEscape(onCancel: @escaping () -> Void) -> Bool {
         unregisterCancelEscape()
-        self.onCancelEscape = onCancel
         guard ensureEventHandler() else { return false }
-
-        let hotKeyID = EventHotKeyID(signature: Self.signature, id: Self.cancelEscapeHotKeyID)
-        let regStatus = RegisterEventHotKey(
-            UInt32(kVK_Escape),
-            0,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &cancelHotKeyRef
+        escapeID = max(4, escapeID &+ 1)
+        let id = EventHotKeyID(signature: Self.signature, id: escapeID)
+        let status = RegisterEventHotKey(
+            UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &cancelHotKeyRef
         )
-        return regStatus == noErr
+        guard status == noErr, cancelHotKeyRef != nil else { return false }
+        onCancelEscape = onCancel
+        return true
     }
 
     func unregisterCancelEscape() {
@@ -71,7 +110,11 @@ final class HotkeyManager {
     }
 
     func unregister() {
-        unregisterToggle()
+        if let ref = toggleHotKeyRef {
+            UnregisterEventHotKey(ref)
+            toggleHotKeyRef = nil
+            activeHotkey = nil
+        }
         unregisterCancelEscape()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
@@ -79,84 +122,40 @@ final class HotkeyManager {
         }
     }
 
-    private func unregisterToggle() {
-        if let ref = toggleHotKeyRef {
-            UnregisterEventHotKey(ref)
-            toggleHotKeyRef = nil
-        }
-    }
-
     private func ensureEventHandler() -> Bool {
         if eventHandlerRef != nil { return true }
         var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
+            eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)
         )
-
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, eventRef, userData in
-                guard let userData, let eventRef else { return noErr }
+                guard let userData, let eventRef else { return OSStatus(eventNotHandledErr) }
                 var hotKeyID = EventHotKeyID()
                 let err = GetEventParameter(
-                    eventRef,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
+                    eventRef, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                    nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID
                 )
-                guard err == noErr else { return noErr }
+                guard err == noErr, hotKeyID.signature == HotkeyManager.signature else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-                if hotKeyID.id == HotkeyManager.toggleHotKeyID {
+                let id = hotKeyID.id
+                if id == manager.toggleID, manager.activeHotkey != nil {
                     DispatchQueue.main.async {
+                        guard id == manager.toggleID, manager.activeHotkey != nil else { return }
                         manager.onTrigger()
                     }
-                } else if hotKeyID.id == HotkeyManager.cancelEscapeHotKeyID, let cancel = manager.onCancelEscape {
+                } else if id == manager.escapeID, let cancel = manager.onCancelEscape {
                     // Capture this session's closure, not whichever one is registered at delivery time.
                     DispatchQueue.main.async { cancel() }
                 }
                 return noErr
             },
-            1,
-            &eventType,
-            selfPtr,
-            &eventHandlerRef
+            1, &eventType, Unmanaged.passUnretained(self).toOpaque(), &eventHandlerRef
         )
         return status == noErr
     }
 
-    deinit {
-        unregister()
-    }
-
-    private static func carbonModifiers(for names: [String]) -> UInt32 {
-        var mask: UInt32 = 0
-        for raw in names {
-            switch raw.lowercased() {
-            case "option", "alt": mask |= UInt32(optionKey)
-            case "command", "cmd": mask |= UInt32(cmdKey)
-            case "control", "ctrl": mask |= UInt32(controlKey)
-            case "shift": mask |= UInt32(shiftKey)
-            default: break
-            }
-        }
-        return mask == 0 ? UInt32(optionKey) : mask
-    }
-
-    private static func keyCode(for key: String) -> UInt32? {
-        let map: [String: Int] = [
-            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D,
-            "e": kVK_ANSI_E, "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H,
-            "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
-            "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P,
-            "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
-            "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
-            "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
-            "space": kVK_Space, "return": kVK_Return, "tab": kVK_Tab
-        ]
-        return map[key.lowercased()].map { UInt32($0) }
-    }
+    deinit { unregister() }
 }
