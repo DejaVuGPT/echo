@@ -28,7 +28,7 @@ swift run echo-tests
 swift run echo-cli doctor
 
 # 单测润色效果与延迟
-swift run echo-cli polish "呃那个我今天试一下 Echo 和 WandaBot 的联调"
+swift run echo-cli polish "呃那个我今天试一下 Echo 和 Wanda Bot 的联调"
 
 # 回放 16kHz 单声道 WAV/PCM 音频全链路实测
 swift run echo-cli replay --verbose /path/to/sample.wav
@@ -48,8 +48,22 @@ swift run echo-cli replay --verbose /path/to/sample.wav
 ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/build-app.sh
 ```
 
-## 同步到 MacBook
+## 本地安装与跨机同步
+
+本机单测、编译打包、停旧进程并安装到 `/Applications/Echo.app`（支持 `--skip-tests`、`--no-launch`）：
 
 ```bash
-./scripts/deploy-macbook.sh <user@macbook-host>
+./scripts/install.sh
+```
+
+MacBook 拉取最新代码并本地编译安装：
+
+```bash
+git pull && ./scripts/install.sh
+```
+
+从 Mac Studio 单向同步配置与词表（仅拉取 `~/.config/echo/config.json` 与 `vocab.txt` 并校正 `0700`/`0600` 权限，不覆盖本机 `history/` 与 `recordings/`；支持 `--vocab-only`、`--dry-run` 及 `ECHO_SYNC_HOST` 环境变量）：
+
+```bash
+./scripts/sync-config.sh mac-studio
 ```

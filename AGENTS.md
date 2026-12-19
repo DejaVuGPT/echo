@@ -15,7 +15,7 @@ Echo 是纯个人自用的极简 macOS 菜单栏语音转文字工具（纯 Swif
 - `Sources/EchoApp/`：极薄 macOS 菜单栏壳（Carbon 全局热键、`AVAudioEngine` 采集、非激活 `NSPanel` 底部波形浮窗、剪贴板安全粘贴）。
 - `Sources/EchoCLI/`：`echo-cli` 命令行联调与音频回放工具（`doctor` / `polish` / `replay` / `history`）。
 - `Tests/EchoCoreTests/`：零 Xcode 依赖的单元测试可执行体（`swift run echo-tests`）。
-- `scripts/`：打包脚本 `build-app.sh`、双机同步脚本 `deploy-macbook.sh`、样本对比评测脚本 `benchmark-samples.py`。
+- `scripts/`：打包脚本 `build-app.sh`、本地测试编译安装脚本 `install.sh`、单向配置拉取脚本 `sync-config.sh`、样本对比评测脚本 `benchmark-samples.py`。
 - `docs/design.md`：架构、协议、长录音容错与演进备忘。
 
 ## 3. 安全与配置红线

@@ -45,7 +45,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
 ## 5. macOS 权限与双机开发策略
 
 - 权限固化：CommandLineTools 环境下 `scripts/build-app.sh` 默认使用 ad-hoc 签名（`-`）。日常高频在 MacBook 迭代时，建议在钥匙串创建本地自签名证书（如 `Echo Dev`）并通过 `ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/build-app.sh` 固定签名，避免每次重编后 macOS 要求重新勾选「麦克风」与「辅助功能」权限。
-- 双机分工：90% 编码、单测、CLI 回放评测与打包在 Mac Studio 完成，通过 `scripts/deploy-macbook.sh` 经 `rsync` 同步 `build/Echo.app` 到 MacBook 的 `/Applications/` 做真机手感验证。
+- 双机分工：主要开发、单测与 CLI 回放评测在 Mac Studio 完成；MacBook 侧通过 `git pull && ./scripts/install.sh` 本地编译安装到 `/Applications/Echo.app`，并通过 `scripts/sync-config.sh` 从 Mac Studio 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。
 
 ## 6. 实测基线与路由备忘（2026-12-19，20 条 Typeless 样本约 30 分钟实测）
 
@@ -58,8 +58,8 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
   - `ollama.com` 走海外代理（TLS ~750 ms），代码层通过复用静态 `URLSession`（HTTP/2 Keep-Alive）免去重复握手。
   - 若切换为官方直连 `https://api.deepseek.com`：模型名应使用 `deepseek-flash`（对应 DeepSeek-V4.1-Flash，代码已自动附带 `thinking: {"type": "disabled"}` 关闭思考），并在 Clash 规则中将 `api.deepseek.com` 设为 `DIRECT`（实测未设直连时走代理 TLS 握手耗时约 5.6 秒，远慢于直连）。
 - MacBook 首次接手试用清单：
-  1. 同步 `build/Echo.app` 到 MacBook 的 `/Applications/Echo.app`（可用 `scripts/deploy-macbook.sh`）。
-  2. 将 `~/.config/echo/config.json`（`chmod 600`）与 `~/.config/echo/vocab.txt` 同步到 MacBook 同路径。
+  1. 在 MacBook 执行 `git pull && ./scripts/install.sh` 本地编译并安装 `/Applications/Echo.app`。
+  2. 执行 `./scripts/sync-config.sh <source-ssh-host>` 将 `~/.config/echo/config.json`（`chmod 600`）与 `vocab.txt` 单向拉取到 MacBook 同路径。
   3. 双击启动，授予「麦克风」与「辅助功能」权限，按 `Option+E` 开始/结束录音验证手感。
 
 ## 7. 与 Wanda Cloud 未来服务端的复用边界
