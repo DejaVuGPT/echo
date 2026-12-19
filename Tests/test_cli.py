@@ -70,6 +70,36 @@ class CLITests(unittest.TestCase):
         for secret in ("user:pass", "xxx", "yyy", "xyz", "#frag", "offline-fixture"):
             self.assertNotIn(secret, result.stdout + result.stderr)
 
+    def test_history_truncates_by_default_and_supports_all(self):
+        history_dir = self.config_dir / "history"
+        history_dir.mkdir()
+        entries = [
+            json.dumps({
+                "id": f"e-{i}",
+                "createdAt": f"2026-12-19T12:{i:02d}:00Z",
+                "durationSeconds": 1.5,
+                "rawText": f"原文 {i}",
+                "polishedText": f"整理 {i}",
+                "status": "completed",
+            }, ensure_ascii=False)
+            for i in range(25)
+        ]
+        (history_dir / "entries.jsonl").write_text("\n".join(entries) + "\n")
+
+        default_out = self.invoke("history")
+        self.assertEqual(default_out.returncode, 0)
+        self.assertIn("仅展示最近 20 条（共 25 条）", default_out.stdout)
+        self.assertIn("[20] ", default_out.stdout)
+        self.assertNotIn("[21] ", default_out.stdout)
+
+        all_out = self.invoke("history", "--all")
+        self.assertEqual(all_out.returncode, 0)
+        self.assertIn("[25] ", all_out.stdout)
+        self.assertNotIn("仅展示最近 20 条", all_out.stdout)
+
+        bad_arg = self.invoke("history", "--unknown")
+        self.assertEqual(bad_arg.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

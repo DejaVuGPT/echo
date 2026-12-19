@@ -100,8 +100,8 @@ public final class HistoryStore: @unchecked Sendable {
     public init(
         fileURL: URL = EchoPaths.historyFile,
         recordingsDir: URL = EchoPaths.recordingsDirectory,
-        limit: Int = 20,
-        keepRecordings: Int = 5
+        limit: Int = 2000,
+        keepRecordings: Int = 2000
     ) {
         self.fileURL = fileURL
         self.recordingsDir = recordingsDir
@@ -111,8 +111,11 @@ public final class HistoryStore: @unchecked Sendable {
         entries = (try? loadFromDisk()) ?? []
     }
 
-    public func recent() -> [HistoryEntry] {
-        lock.withLock { Array(entries.prefix(limit)) }
+    public func recent(limit maxCount: Int? = nil) -> [HistoryEntry] {
+        lock.withLock {
+            let effective = maxCount.map { min(limit, max(0, $0)) } ?? limit
+            return Array(entries.prefix(effective))
+        }
     }
 
     public func updateRetention(limit: Int, keepRecordings: Int) {

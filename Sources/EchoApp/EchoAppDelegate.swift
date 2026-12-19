@@ -566,9 +566,24 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(launchItem)
 
         menu.addItem(.separator())
+        let versionItem = NSMenuItem(title: "版本 \(appVersionDisplay())", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+
         let quitItem = NSMenuItem(title: "退出 Echo", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    private func appVersionDisplay() -> String {
+        let info = Bundle.main.infoDictionary
+        if let build = info?["EchoBuildVersion"] as? String, !build.isEmpty {
+            return build
+        }
+        if let short = info?["CFBundleShortVersionString"] as? String, !short.isEmpty {
+            return short.hasPrefix("v") ? short : "v\(short)"
+        }
+        return "dev"
     }
 
     private func addCancelItem(_ title: String, to menu: NSMenu) {
@@ -579,8 +594,11 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addHistoryMenu(to root: NSMenu) {
-        let items = historyStore.recent()
-        let historyRoot = NSMenuItem(title: "最近记录（\(items.count)）", action: nil, keyEquivalent: "")
+        let allItems = historyStore.recent()
+        let menuLimit = 20
+        let items = Array(allItems.prefix(menuLimit))
+        let countLabel = allItems.count > menuLimit ? "\(items.count) / \(allItems.count)" : "\(items.count)"
+        let historyRoot = NSMenuItem(title: "最近记录（\(countLabel)）", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         if items.isEmpty {
             let empty = NSMenuItem(title: "暂无转写记录", action: nil, keyEquivalent: "")

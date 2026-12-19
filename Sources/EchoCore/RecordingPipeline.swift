@@ -347,7 +347,7 @@ public actor RecordingPipeline {
         } else {
             let recentHistory = RecentHistoryContext.build(
                 rawTranscript: raw, activeApp: currentActiveApp,
-                entries: historyStore.recent(), excludeEntryID: currentEntryID
+                entries: historyStore.recent(limit: 20), excludeEntryID: currentEntryID
             )
             let polish = polisherFactory(config.llm, currentVocab)
             do {
@@ -408,7 +408,7 @@ public actor RecordingPipeline {
         let recentHistory = RecentHistoryContext.build(
             rawTranscript: entry.rawText,
             activeApp: entry.activeApp,
-            entries: historyStore.recent(),
+            entries: historyStore.recent(limit: 20),
             now: entry.createdAt,
             excludeEntryID: entry.id
         )

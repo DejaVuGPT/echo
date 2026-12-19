@@ -178,6 +178,9 @@ extension TestRunner {
             try expect(decoded.llm.chunkPolishThresholdChars == 1200, "chunkPolishThresholdChars default mismatch")
             try expect(decoded.llm.chunkTargetChars == 850, "chunkTargetChars default mismatch")
             try expect(decoded.llm.maxConcurrentChunks == 3, "maxConcurrentChunks default mismatch")
+            let freshDefaults = EchoConfig()
+            try expect(freshDefaults.historyLimit == 2000, "default historyLimit should be 2000")
+            try expect(freshDefaults.keepAudioRecordings == 2000, "default keepAudioRecordings should be 2000")
         }
 
         await runTest("vocabLoadExistingAndMissing") {

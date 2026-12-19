@@ -12,9 +12,9 @@
 
 - `~/.config/echo/config.json`（权限 `0600`）：ASR 与 LLM 端点、API Key、热键及留底策略
 - `~/.config/echo/vocab.txt`：个人词表，支持纯词条与 `错词 -> 正确词` 映射，自动双向注入 ASR 与润色 Prompt
-- `~/.config/echo/history/entries.jsonl`：最近 20 条转写记录（含 ASR 原文与整理稿）
+- `~/.config/echo/history/entries.jsonl`：默认保留最近 2000 条转写记录（含 ASR 原文与整理稿；菜单栏展示最新 20 条）
 - `~/.config/echo/recordings/pending/`：新录音先写到这里。异常退出、历史写入失败、识别或润色失败、原文待整理及转写告警的录音不受普通录音配额影响，重启后依然保留。
-- `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入这里，默认保留最近 5 条。目录权限 `0700`，WAV 权限 `0600`。
+- `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入这里，默认保留最近 2000 条。目录权限 `0700`，WAV 权限 `0600`。
 
 修改 `config.json` 的 `hotkey` 后，空闲时打开菜单即可应用。按键支持 A–Z、Space、Return、Tab，至少需要一个修饰键（Option/Alt、Command/Cmd、Control/Ctrl、Shift）。配置无效或组合被占用时，旧热键继续生效，菜单显示实际组合和错误原因。
 
@@ -49,7 +49,7 @@ python3 -m unittest Tests/test_cli.py
 
 覆盖率脚本隔离配置和 profile，检查 `Sources/EchoCore/*.swift` 是否全部计入。全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
 
-[GitHub Actions](.github/workflows/ci.yml) 在推送到 `main` 或向 `main` 提交 PR 时，于 `macos-latest` 执行上述验证。CI 不能替代本机纯 CommandLineTools 构建及 [真机验收](TODO.md)。默认生成 `build/Echo.app`（1.0.0，临时签名），不安装、不启动。
+[GitHub Actions](.github/workflows/ci.yml) 在推送到 `main` 或向 `main` 提交 PR 时，于 `macos-latest` 执行上述验证。CI 不能替代本机纯 CommandLineTools 构建及 [真机验收](TODO.md)。默认生成 `build/Echo.app`（自动取最近 Git tag 作为版本号并注入菜单栏底部显示，临时签名），不安装、不启动。
 
 ## CLI 只读检查（离线）
 

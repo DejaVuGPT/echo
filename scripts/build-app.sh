@@ -4,12 +4,35 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Echo"
 BUNDLE_ID="${ECHO_BUNDLE_ID:-com.robbin.echo}"
-APP_VERSION="${ECHO_VERSION:-1.0.0}"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 SIGN_IDENTITY="${ECHO_SIGN_IDENTITY:--}"
 
 cd "$ROOT_DIR"
+
+GIT_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+DEFAULT_VERSION="${GIT_TAG#v}"
+if [[ -z "$DEFAULT_VERSION" ]]; then
+  DEFAULT_VERSION="1.0.0"
+fi
+
+if [[ -n "${ECHO_VERSION:-}" ]]; then
+  APP_VERSION="${ECHO_VERSION#v}"
+  BUILD_DISPLAY_VERSION="v${APP_VERSION}"
+else
+  APP_VERSION="$DEFAULT_VERSION"
+  if [[ -n "$GIT_TAG" ]]; then
+    BUILD_DISPLAY_VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo "v${APP_VERSION}")"
+  else
+    SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    if [[ -n "$SHORT_SHA" ]]; then
+      BUILD_DISPLAY_VERSION="v${APP_VERSION} (${SHORT_SHA})"
+    else
+      BUILD_DISPLAY_VERSION="v${APP_VERSION}"
+    fi
+  fi
+fi
+BUNDLE_VERSION="$(git rev-list --count HEAD 2>/dev/null || echo "1")"
 
 echo "==> Building release binary (EchoApp)..."
 swift build -c release --product EchoApp
@@ -48,7 +71,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${BUNDLE_VERSION}</string>
+  <key>EchoBuildVersion</key>
+  <string>${BUILD_DISPLAY_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -65,4 +90,4 @@ echo "==> Signing $APP_BUNDLE with identity: $SIGN_IDENTITY"
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 codesign --verify --verbose=1 "$APP_BUNDLE"
 
-echo "==> Done: $APP_BUNDLE"
+echo "==> Done: $APP_BUNDLE (${BUILD_DISPLAY_VERSION}, build ${BUNDLE_VERSION})"

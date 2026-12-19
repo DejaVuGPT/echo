@@ -83,7 +83,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期
 
 - 权限固化：CommandLineTools 环境下 `scripts/build-app.sh` 默认使用 ad-hoc 签名（`-`）。日常高频在 MacBook 迭代时，建议在钥匙串创建本地自签名证书（如 `Echo Dev`）并通过 `ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/build-app.sh` 固定签名，避免每次重编后 macOS 要求重新勾选「麦克风」与「辅助功能」权限。
 - 双机分工：主要开发、单测与 CLI 回放评测在 Mac Studio 完成；MacBook 侧通过 `git pull && ./scripts/install.sh` 本地编译安装到 `/Applications/Echo.app`，并通过 `scripts/sync-config.sh` 从 Mac Studio 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。
-- 打包默认版本 `1.0.0`，可通过 `ECHO_VERSION` 覆盖。构建仅生成当前工作区的 `build/Echo.app`。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前必须得到明确授权。
+- 打包版本号默认自动读取最近 Git tag（缺省回退 `1.0.0`），并将 `git describe --tags --always --dirty` 写入 `Info.plist` 的 `EchoBuildVersion` 供菜单栏底部展示，可通过 `ECHO_VERSION` 手动覆盖；历史与顶层普通录音默认配额均为 2000 条，菜单栏下拉仅渲染最新 20 条。构建仅生成当前工作区的 `build/Echo.app`。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前必须得到明确授权。
 
 ## 6. 实测基线与路由备忘（2026-12-19，20 条 Typeless 样本约 30 分钟实测）
 

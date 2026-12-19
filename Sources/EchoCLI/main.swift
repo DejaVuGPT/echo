@@ -21,8 +21,7 @@ struct EchoCLI {
             case "replay":
                 try await runReplay(args: options)
             case "history":
-                guard options.isEmpty else { usageError("history 不接受参数：\(options[0])") }
-                try runHistory()
+                try runHistory(args: options)
             case "-h", "--help", "help":
                 printUsage()
             default:
@@ -50,7 +49,7 @@ struct EchoCLI {
           echo-cli replay [--fast] [--no-polish] [--verbose] [--save-history | --no-history] <audio.wav|pcm>
                                                           回放 16kHz 单声道音频，默认隔离历史与录音（同 --no-history）
                                                           --save-history 才写入所选配置目录
-          echo-cli history                                查看最近转写历史记录
+          echo-cli history [--all]                        查看最近转写历史记录（默认前 20 条）
         """)
     }
 
@@ -199,18 +198,30 @@ struct EchoCLI {
         }
     }
 
-    static func runHistory() throws {
+    static func runHistory(args: [String]) throws {
+        var showAll = false
+        for arg in args {
+            switch arg {
+            case "--all": showAll = true
+            default: usageError("history 不接受参数：\(arg)")
+            }
+        }
         let config = try ConfigLoader.readIfPresent() ?? EchoConfig()
         let store = HistoryStore(limit: config.historyLimit, keepRecordings: config.keepAudioRecordings)
-        let items = store.recent()
-        if items.isEmpty {
+        let allItems = store.recent()
+        if allItems.isEmpty {
             print("暂无历史记录。")
             return
         }
+        let defaultLimit = 20
+        let items = showAll ? allItems : Array(allItems.prefix(defaultLimit))
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm:ss"
         for (idx, item) in items.enumerated() {
             print("[\(idx + 1)] \(fmt.string(from: item.createdAt)) (\(String(format: "%.1fs", item.durationSeconds)), \(item.status.rawValue)) \(item.preview)")
+        }
+        if !showAll && allItems.count > defaultLimit {
+            print("仅展示最近 \(defaultLimit) 条（共 \(allItems.count) 条），加 --all 查看全部。")
         }
     }
 }

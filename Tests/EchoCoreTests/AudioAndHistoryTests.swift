@@ -65,6 +65,10 @@ extension TestRunner {
 
             let reloaded = HistoryStore(fileURL: histFile, recordingsDir: recDir, limit: 2, keepRecordings: 1)
             try expect(reloaded.recent().count == 2, "expected 2 entries")
+            try expect(reloaded.recent(limit: 1).count == 1, "expected 1 sliced entry")
+            try expect(reloaded.recent(limit: 1).first?.id == "3", "expected newest entry in slice")
+            try expect(reloaded.recent(limit: 0).isEmpty, "zero limit should return empty array")
+            try expect(reloaded.recent(limit: 10).count == 2, "limit above store cap should clamp")
             try expect(reloaded.recent().first?.id == "3", "expected newest entry first")
             try expect(FileManager.default.fileExists(atPath: wav2.path), "newest wav should remain")
             try expect(!FileManager.default.fileExists(atPath: wav1.path), "oldest wav should be pruned")
