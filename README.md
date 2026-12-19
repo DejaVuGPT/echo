@@ -15,8 +15,9 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 ## 核心特点
 
 - 纯 Swift 原生轻量：直接基于 AppKit、Foundation、AVAudioEngine 与 Carbon 构建，零外部包依赖，内存与电量开销极低。
+- 中文口述，直接输出英文：按 `Option+Shift+E` 开始英文直译。Echo 保留识别原文，每段只调用一次 LLM，直接生成英文，不先生成中文整理稿。
 - 不抢焦点、不污染剪贴板：非激活浮窗胶囊展示实时声波与处理进度；自动粘贴前复核前台应用 PID，并为临时剪贴板打上瞬态标记（避免污染 Raycast、Paste、Maccy、Alfred 等剪贴板历史），粘贴后自动恢复原剪贴板内容。
-- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再润色；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发润色，合并时保留列表衔接和英文词间空格。录音与润色过程中随时按 `Esc` 取消。
+- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再整理或翻译；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发处理，合并时保留列表衔接和英文词间空格。录音或处理时可在菜单或胶囊中取消；临时热键注册成功时也可按 `Esc`。
 - 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
 - 模型与配置完全可控：自带 API Key 直连阿里云百炼实时 ASR 与任意 OpenAI 兼容 LLM（Ollama Cloud、DeepSeek 官网、百炼等），快捷键、录音静音、留底数量均可自定义。
 - 本地存储与隐私：不抓取屏幕或编辑器正文，不读取剪贴板历史，不收集任何账号或遥测数据；配置、历史与录音全部保存在 `~/.config/echo/`（目录权限 `0700`，文件权限 `0600`）。
@@ -26,7 +27,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 - macOS 14.0（Sonoma）及以上
 - Apple Command Line Tools（约几百 MB，不需要安装完整 Xcode）
 - 一个阿里云百炼 API Key（用于 `qwen3-asr-flash-realtime` 实时语音识别）
-- 可选：一个 OpenAI 兼容 LLM API Key（Ollama Cloud、DeepSeek 官网或百炼，用于口语整理润色；也可以关闭润色直接输出 ASR 原文）
+- 可选：一个 OpenAI 兼容 LLM API Key（Ollama Cloud、DeepSeek 官网或百炼，用于中文整理和英文直译；关闭 LLM 后仅可输出 ASR 原文）
 
 ## 5 分钟快速上手
 
@@ -104,7 +105,17 @@ chmod 600 ~/.config/echo/config.json
 
 1. 首次按下 `Option+E`（默认快捷键）时，macOS 会请求「麦克风」权限，点击允许。
 2. 如需识别完成后自动粘贴上屏，点击菜单栏里的「开启辅助功能权限」，在「系统设置 -> 隐私与安全性 -> 辅助功能」中勾选 Echo。未开启辅助功能权限时，Echo 仍可正常识别并自动复制到剪贴板，手动按 `Cmd+V` 粘贴即可。
-3. 使用方式：按一次 `Option+E` 开始说话，说完再按一次 `Option+E` 结束并上屏。录音时按 `Esc` 取消本次采集；整理时取消不会丢失已保存的原文。录音或整理时从「最近记录」复制，剪贴板仍会更新，提示不会遮住声波或进度。
+3. 使用方式：按一次 `Option+E` 开始说话，说完再按一次 `Option+E` 结束并上屏。录音时可点胶囊的取消按钮；菜单标有 `(Esc)` 时也可按 `Esc`。处理时取消不会丢失已保存的原文。录音或整理时从「最近记录」复制，剪贴板仍会更新，提示不会遮住声波或进度。
+
+### 中文口述，输出英文
+
+1. 在 `config.json` 中开启 `llm.enabled` 并配置 LLM Key。未就绪时，菜单会显示原因，英文录音不会启动麦克风或 ASR。
+2. 单次翻译：按 `Option+Shift+E` 或选择「开始英文直译录音」。看到菜单栏和录音胶囊的 `EN` 后说中文。说完按任一录音热键结束，或选择「结束并翻译」。输出模式在启动时锁定，停录按哪个键都不会改变它。
+3. 连续翻译：空闲时勾选「默认输出为英文（重启后恢复中文）」，之后主热键 `Option+E` 也会启动英文直译。取消勾选即恢复中文。此开关只在内存中生效，不写入配置文件。
+
+英文直译不受短句阈值限制。翻译失败时不会把中文当作译文粘贴或复制；已保存的原文可在「最近记录」找回，录音留在 `recordings/pending/`。中文整理失败时仍按 `fallbackToRawOnPolishError` 决定是否输出原文，并明确提示回退。
+
+「最近记录」中，`[EN]` 表示已有英文译稿，`[待翻译]` 和 `[翻译失败]` 表示可从原文重试。「重新翻译并复制」会更新这条英文记录；「翻译为英文并复制」只临时翻译 ASR 原文，不改原记录或 WAV。历史动作只复制，不自动粘贴。
 
 ## 创建本地自签名证书（强烈推荐）
 
@@ -139,7 +150,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ## 配置说明
 
-配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层及 `asr`、`llm`、`hotkey` 都可以只填要修改的字段。缺省或 `null` 的字段使用默认值，类型错误仍会报错。例如 `{"hotkey":{"key":"r"}}` 使用默认修饰键，对应 `Option+R`。
+配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层及 `asr`、`llm`、`hotkey`、`translateHotkey` 都可以只填要修改的字段。缺省或 `null` 通常使用默认值，唯一例外是 `translateHotkey: null` 会关闭翻译热键；类型错误仍会报错。例如 `{"hotkey":{"key":"r"}}` 使用默认修饰键，对应 `Option+R`。
 
 ### 常见润色服务端点配置
 
@@ -188,7 +199,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 4. 关闭润色，仅使用实时语音识别原文
 
-在 `llm` 对象内设置 `"enabled": false`，直接输出 ASR 原文。「重新润色并复制」也会禁用；重新开启后可手动整理短句。取消或跳过重试不会改写历史。
+在 `llm` 对象内设置 `"enabled": false`，直接输出 ASR 原文。英文直译和「重新润色并复制」也会禁用；重新开启后可手动整理短句。取消重试不会改写历史。
 
 ### 常用配置项说明
 
@@ -198,33 +209,36 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
 | `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
 | `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
-| `llm.minCharsToPolish` | `4` | 短于该字数的口述跳过自动润色；启用润色时，菜单「重新润色并复制」不受此限制 |
-| `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发润色，优先在段落和句末切分 |
+| `llm.minCharsToPolish` | `4` | 仅限制中文自动整理；手动重试和英文直译不受此限制 |
+| `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
 | `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
 | `hotkey.key` / `hotkey.modifiers` | `"e"` / `["option"]` | 全局快捷键配置，详见下文 |
+| `translateHotkey.key` / `translateHotkey.modifiers` | `"e"` / `["option", "shift"]` | 单次英文直译热键；整个 `translateHotkey` 设为 `null` 可关闭 |
 | `historyLimit` | `1000` | 本地历史文件最多保留的转写条数（菜单栏下拉只展示最新 20 条） |
 | `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 最多保留份数 |
 | `muteBackgroundAudio` | `true` | 录音期间自动静音默认输出设备，结束或取消后恢复原状态（也可在菜单栏一键切换） |
 | `interactionSounds` | `false` | 是否播放开始、结束与取消提示音 |
 | `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（毫秒，最低 80） |
-| `fallbackToRawOnPolishError` | `true` | 润色失败时是否自动回退输出 ASR 原文 |
+| `fallbackToRawOnPolishError` | `true` | 仅控制中文整理失败时是否回退输出 ASR 原文，英文直译始终不回退 |
 
-长稿达到阈值后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。若服务端报错、截断或拦截任一段，整次润色按失败处理，不输出半稿。
+长稿达到阈值后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。若服务端报错、截断或拦截任一段，整次整理或翻译按失败处理，不输出半稿。
 
 ### 自定义全局快捷键
 
-在 `config.json` 中修改 `hotkey` 即可更换快捷键，例如改成 `Command+Shift+Space`：
+在 `config.json` 中分别设置主热键和单次翻译热键。下面的示例把主热键改为 `Command+Shift+Space`，翻译热键改为 `Option+Shift+R`：
 
 ```json
-"hotkey": {
-  "key": "space",
-  "modifiers": ["command", "shift"]
+{
+  "hotkey": { "key": "space", "modifiers": ["command", "shift"] },
+  "translateHotkey": { "key": "r" }
 }
 ```
 
+- 旧配置缺少 `translateHotkey` 或填 `{}` 时，默认启用 `Option+Shift+E`。只填 `modifiers` 时按键默认为 `e`。要关闭翻译热键，请写 `"translateHotkey": null`，不要删除该字段。菜单入口仍可使用。
+
 - 支持的主键：`a`–`z`、`space`、`return`、`tab`。
 - 支持的修饰键（至少一个，可组合多个）：`option` / `alt`、`command` / `cmd`、`control` / `ctrl`、`shift`。
-- 保存后无需重启，空闲时点开一次菜单栏即可自动生效。若配置无效或快捷键已被其他应用占用，Echo 会保留原快捷键并在菜单栏顶部提示具体原因。
+- 保存后无需重启，空闲时打开菜单即可应用。两个组合相同时主热键优先，翻译热键停用。按键拼写无效或注册失败时尽量保留旧组合；以菜单顶部显示的实际热键和错误提示为准。
 
 ### 个人词表（`vocab.txt`）
 
@@ -245,7 +259,7 @@ Swfit -> Swift
 
 ### 数据目录与隐私留底
 
-音频会发送给你配置的 ASR 服务。开启润色时，Echo 会将转写原文和词表提示发送给配置的 LLM，还可能随请求发送前台应用名和当前前台窗口标题。对于不超过 120 字的短句，还可能附带同一应用近 3 分钟内已完成润色且无告警的上文（最多 2 条、合计 200 字）。取消整理、处理失败或跳过润色的记录不会作为上文发送。
+音频会发送给你配置的 ASR 服务。整理或翻译时，Echo 会将转写原文和词表提示发送给配置的 LLM，还可能随请求发送前台应用名和当前前台窗口标题。英文直译不附带最近历史，长稿分段仅参考同一次口述的前段原文末尾。中文整理时，对于不超过 120 字的短句，还可能附带同一应用近 3 分钟内已完成润色且无告警的上文（最多 2 条、合计 200 字）。英文、未知模式、禁用历史、取消整理、处理失败或跳过润色的记录不会作为上文发送。
 
 如果开始和停录时的前台应用 PID 不同，或任一 PID 无法确认，Echo 会舍弃原窗口标题，不附带最近历史，最多使用停录时可确认的应用名。这条记录以后重新润色时也不附带最近历史，即使两个应用同名。停录后再切换应用，或无法确认粘贴目标时，只复制不自动粘贴。
 
@@ -253,8 +267,8 @@ Swfit -> Swift
 
 - `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
 - `~/.config/echo/vocab.txt`（首次创建时 `0600`）：个人词表与误听纠错映射
-- `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿）；菜单从最近一次已发布的内存快照读取最新 20 条及总数，不等待磁盘提交。超过 20 条时显示 `最近记录（20 / 总数）`。当天显示 `HH:mm`，其他日期显示 `MM-dd HH:mm`
-- `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别或润色失败、原文待整理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
+- `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿或英文译稿）；菜单从最近一次已发布的内存快照读取最新 20 条及总数，不等待磁盘提交。超过 20 条时显示 `最近记录（20 / 总数）`。当天显示 `HH:mm`，其他日期显示 `MM-dd HH:mm`
+- `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别、整理或翻译失败、原文待处理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
 
 短句等自动跳过润色的录音在无告警时会进入顶层配额。之后手动重新润色失败时，仍在顶层的 WAV 会移回 `pending/`，即使对应历史被挤出也不会被配额清理。
@@ -265,7 +279,7 @@ Swfit -> Swift
 
 ### 离线只读检查
 
-`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 只输出端点协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。润色请求附带应用名、窗口标题、最近历史或前段上文时，HTTP 错误只显示状态码和本地安全提示。
+`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 显示两组热键的配置状态和英文翻译就绪状态，不探测系统热键占用。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。润色请求附带应用名、窗口标题、最近历史或前段上文时，HTTP 错误只显示状态码和本地安全提示。
 
 ```bash
 swift run echo-cli doctor
@@ -285,9 +299,13 @@ swift run echo-cli history --all    # 查看全部本地历史
   trap 'rm -rf "$ECHO_CONFIG_DIR"' EXIT
 
   swift run echo-cli polish "呃那个我今天试一下 Echo 和 SwiftPM 的联调"
+  swift run echo-cli polish --translate --app Mail "能不能把周五的会议改到下周一？"
   swift run echo-cli replay --verbose /path/to/sample.wav
+  swift run echo-cli replay --translate --fast /path/to/sample.wav
 )
 ```
+
+上例需先在环境中提供相应的 Key（默认 ASR 用 `DASHSCOPE_API_KEY`，LLM 用 `OLLAMA_API_KEY`）。`polish --translate` 直接翻译文本，`replay --translate` 先识别音频再直译。翻译不可用或失败返回退出码 1；`--translate` 与 `--no-polish` 互斥，同时指定返回 2。
 
 `replay` 默认使用独立临时历史与录音目录（等同于 `--no-history`），结束后自动清理。识别失败时只报告原因，不提示已留底。只有显式传入 `--save-history` 才写入目标配置目录；识别失败且已保存录音时，会提示查看该目录下的 `recordings/pending/`。
 

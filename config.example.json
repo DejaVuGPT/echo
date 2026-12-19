@@ -27,6 +27,10 @@
     "key": "e",
     "modifiers": ["option"]
   },
+  "translateHotkey": {
+    "key": "e",
+    "modifiers": ["option", "shift"]
+  },
   "vocabPath": "~/.config/echo/vocab.txt",
   "historyLimit": 1000,
   "keepAudioRecordings": 1000,

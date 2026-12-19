@@ -25,6 +25,23 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     /// A display name cannot re-establish PID identity on a later retry.
     public var disableRecentHistory: Bool?
 
+    // Preserve future wire values when unrelated entries are written back to JSONL.
+    private var rawOutputMode: String?
+    private enum CodingKeys: String, CodingKey {
+        case id, createdAt, durationSeconds, activeApp, rawText, polishedText, audioPath
+        case asrLatencyMs, polishLatencyMs, status, errorMessage, asrWarning, audioWarning, disableRecentHistory
+        case rawOutputMode = "outputMode"
+    }
+
+    public var outputMode: OutputMode? {
+        get { rawOutputMode.flatMap(OutputMode.init(rawValue:)) }
+        set { rawOutputMode = newValue?.rawValue }
+    }
+
+    public var hasUnknownOutputMode: Bool {
+        rawOutputMode != nil && outputMode == nil
+    }
+
     // A clean pass-through can enter the WAV quota without having a polished draft.
     var isCleanCompletion: Bool {
         status == .completed && asrWarning == nil && audioWarning == nil && errorMessage == nil
@@ -41,7 +58,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         asrLatencyMs: Int? = nil,
         polishLatencyMs: Int? = nil,
         status: HistoryStatus = .rawSaved,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        outputMode: OutputMode? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -54,14 +72,25 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.polishLatencyMs = polishLatencyMs
         self.status = status
         self.errorMessage = errorMessage
+        self.rawOutputMode = outputMode?.rawValue
     }
 
-    var hasPolishedText: Bool {
+    /// Missing mode is a legacy Chinese entry. Unknown wire values have no safe default.
+    public var effectiveOutputMode: OutputMode? {
+        hasUnknownOutputMode ? nil : (outputMode ?? .polish)
+    }
+
+    package var hasUsableTranscript: Bool {
+        status != .asrFailed && !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var hasPolishedText: Bool {
         !(polishedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // Compare mutable fields, not createdAt: ISO 8601 persistence drops fractional seconds.
     func matchesSnapshot(_ other: HistoryEntry) -> Bool {
+        rawOutputMode == other.rawOutputMode &&
         rawText == other.rawText && polishedText == other.polishedText && status == other.status &&
         activeApp == other.activeApp && audioPath == other.audioPath && asrWarning == other.asrWarning &&
         audioWarning == other.audioWarning && errorMessage == other.errorMessage &&
@@ -188,8 +217,12 @@ public final class HistoryStore: @unchecked Sendable {
             let stale = base?.matchesSnapshot(current) != true
             let writesSuccess = entry.status == .completed && entry.hasPolishedText
             // Compare against the input snapshot, even if a concurrent writer refreshed our cache.
-            // A successful result may supersede a failure, but never a newer successful result.
-            if (current.hasPolishedText && !writesSuccess) || (stale && (current.hasPolishedText || !writesSuccess)) {
+            // A fresh draft may change mode. Only a same-mode success can supersede
+            // a stale failure, and no stale result may replace an existing draft with text.
+            let sameModeSuccess = writesSuccess && current.effectiveOutputMode == entry.effectiveOutputMode
+            if current.hasUnknownOutputMode ||
+                (current.hasPolishedText && !sameModeSuccess) ||
+                (stale && (current.hasPolishedText || !sameModeSuccess)) {
                 publish(disk)
                 return current
             }

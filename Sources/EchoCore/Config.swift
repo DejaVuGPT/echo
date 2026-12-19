@@ -1,5 +1,10 @@
 import Foundation
 
+public enum OutputMode: String, Codable, Equatable, Sendable {
+    case polish = "polish"
+    case translateToEnglish = "translate_to_english"
+}
+
 public struct ASRConfig: Codable, Equatable, Sendable {
     public var provider: String
     public var endpoint: String
@@ -129,9 +134,14 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         self.modifiers = modifiers
     }
 
+    public static let translationDefault = HotkeyConfig(key: "e", modifiers: ["option", "shift"])
+
     public init(from decoder: Decoder) throws {
+        try self.init(from: decoder, defaults: HotkeyConfig())
+    }
+
+    fileprivate init(from decoder: Decoder, defaults: HotkeyConfig) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let defaults = HotkeyConfig()
         key = try c.decodeIfPresent(String.self, forKey: .key) ?? defaults.key
         modifiers = try c.decodeIfPresent([String].self, forKey: .modifiers) ?? defaults.modifiers
     }
@@ -141,6 +151,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public var asr: ASRConfig
     public var llm: LLMConfig
     public var hotkey: HotkeyConfig
+    public var translateHotkey: HotkeyConfig?
     public var vocabPath: String
     public var historyLimit: Int
     public var keepAudioRecordings: Int
@@ -149,10 +160,16 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public var interactionSounds: Bool
     public var muteBackgroundAudio: Bool
 
+    private enum CodingKeys: String, CodingKey {
+        case asr, llm, hotkey, translateHotkey, vocabPath, historyLimit, keepAudioRecordings
+        case pasteRestoreDelayMs, fallbackToRawOnPolishError, interactionSounds, muteBackgroundAudio
+    }
+
     public init(
         asr: ASRConfig = ASRConfig(),
         llm: LLMConfig = LLMConfig(),
         hotkey: HotkeyConfig = HotkeyConfig(),
+        translateHotkey: HotkeyConfig? = .translationDefault,
         vocabPath: String = "",
         historyLimit: Int = 1000,
         keepAudioRecordings: Int = 1000,
@@ -164,6 +181,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.asr = asr
         self.llm = llm
         self.hotkey = hotkey
+        self.translateHotkey = translateHotkey
         self.vocabPath = vocabPath
         self.historyLimit = historyLimit
         self.keepAudioRecordings = keepAudioRecordings
@@ -179,6 +197,13 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.asr = try c.decodeIfPresent(ASRConfig.self, forKey: .asr) ?? defaults.asr
         self.llm = try c.decodeIfPresent(LLMConfig.self, forKey: .llm) ?? defaults.llm
         self.hotkey = try c.decodeIfPresent(HotkeyConfig.self, forKey: .hotkey) ?? defaults.hotkey
+        if !c.contains(.translateHotkey) {
+            translateHotkey = defaults.translateHotkey
+        } else if try c.decodeNil(forKey: .translateHotkey) {
+            translateHotkey = nil
+        } else {
+            translateHotkey = try HotkeyConfig(from: c.superDecoder(forKey: .translateHotkey), defaults: .translationDefault)
+        }
         self.vocabPath = try c.decodeIfPresent(String.self, forKey: .vocabPath) ?? defaults.vocabPath
         self.historyLimit = try c.decodeIfPresent(Int.self, forKey: .historyLimit) ?? defaults.historyLimit
         self.keepAudioRecordings = try c.decodeIfPresent(Int.self, forKey: .keepAudioRecordings) ?? defaults.keepAudioRecordings
@@ -186,6 +211,26 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.fallbackToRawOnPolishError = try c.decodeIfPresent(Bool.self, forKey: .fallbackToRawOnPolishError) ?? defaults.fallbackToRawOnPolishError
         self.interactionSounds = try c.decodeIfPresent(Bool.self, forKey: .interactionSounds) ?? defaults.interactionSounds
         self.muteBackgroundAudio = try c.decodeIfPresent(Bool.self, forKey: .muteBackgroundAudio) ?? defaults.muteBackgroundAudio
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(asr, forKey: .asr)
+        try c.encode(llm, forKey: .llm)
+        try c.encode(hotkey, forKey: .hotkey)
+        if let translateHotkey {
+            try c.encode(translateHotkey, forKey: .translateHotkey)
+        } else {
+            // Omission enables the default shortcut on the next load.
+            try c.encodeNil(forKey: .translateHotkey)
+        }
+        try c.encode(vocabPath, forKey: .vocabPath)
+        try c.encode(historyLimit, forKey: .historyLimit)
+        try c.encode(keepAudioRecordings, forKey: .keepAudioRecordings)
+        try c.encode(pasteRestoreDelayMs, forKey: .pasteRestoreDelayMs)
+        try c.encode(fallbackToRawOnPolishError, forKey: .fallbackToRawOnPolishError)
+        try c.encode(interactionSounds, forKey: .interactionSounds)
+        try c.encode(muteBackgroundAudio, forKey: .muteBackgroundAudio)
     }
 
     public var resolvedVocabURL: URL {

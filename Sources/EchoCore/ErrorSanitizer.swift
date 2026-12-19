@@ -3,6 +3,10 @@ import Foundation
 /// Reduce upstream errors before they can reach a log, menu, or history entry.
 package enum ErrorSanitizer {
     package static func endpointSummary(_ rawURL: String, apiKey: String = "") -> String {
+        compact(redactSecrets(sanitizedEndpoint(rawURL, apiKey: apiKey), apiKey: apiKey))
+    }
+
+    private static func sanitizedEndpoint(_ rawURL: String, apiKey: String) -> String {
         guard var parts = URLComponents(string: rawURL, encodingInvalidCharacters: false),
               parts.scheme != nil, let host = parts.host, !host.isEmpty, parts.url != nil else {
             return "无效地址"
@@ -19,7 +23,7 @@ package enum ErrorSanitizer {
             || path.range(of: credential, options: .regularExpression) != nil {
             parts.path = "/***"
         }
-        return redactSecrets(parts.string ?? "无效地址", apiKey: apiKey)
+        return parts.string ?? "无效地址"
     }
 
     private static let fallback = "上游服务未提供可显示的错误摘要"
@@ -39,7 +43,7 @@ package enum ErrorSanitizer {
         return fallback
     }
 
-    static func httpSummary(
+    package static func httpSummary(
         _ body: String, apiKey: String = "", transcript: String = "", hasPrivateContext: Bool = false
     ) -> String {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -63,18 +67,28 @@ package enum ErrorSanitizer {
         }
         let fence = summary.range(of: #"(?i)<\s*/?\s*(?:recent_history|context|transcript)"#, options: .regularExpression)
         let prefix = String(summary[..<(fence?.lowerBound ?? summary.endIndex)])
-        let safe = transcript.isEmpty ? prefix : prefix.replacingOccurrences(of: transcript, with: "***")
-        return redact(safe, apiKey: apiKey)
+        // A one-character transcript can break a URL scheme or a credential marker.
+        // Sanitize both sides of an echoed transcript before masking, then truncate once.
+        var safe = redactedContent(prefix, apiKey: apiKey)
+        if !transcript.isEmpty {
+            let needle = redactedContent(transcript, apiKey: apiKey)
+            if !needle.isEmpty { safe = safe.replacingOccurrences(of: needle, with: "***") }
+        }
+        return compact(safe)
     }
 
     private static let embeddedURL = try? NSRegularExpression(pattern: #"(?i)(?:https?|wss?)://[^\s<>"]+"#)
 
     static func redact(_ message: String, apiKey: String = "") -> String {
+        compact(redactedContent(message, apiKey: apiKey))
+    }
+
+    private static func redactedContent(_ message: String, apiKey: String) -> String {
         guard let embeddedURL else { return fallback }
         let text = NSMutableString(string: message)
         let matches = embeddedURL.matches(in: message, range: NSRange(location: 0, length: text.length))
         for match in matches.reversed() {
-            let summary = endpointSummary(text.substring(with: match.range), apiKey: apiKey)
+            let summary = sanitizedEndpoint(text.substring(with: match.range), apiKey: apiKey)
             text.replaceCharacters(in: match.range, with: summary)
         }
         return redactSecrets(text as String, apiKey: apiKey)
@@ -94,6 +108,10 @@ package enum ErrorSanitizer {
         if let fence = text.range(of: "<transcript", options: .caseInsensitive) {
             text.removeSubrange(fence.lowerBound...)
         }
+        return text
+    }
+
+    private static func compact(_ text: String) -> String {
         let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !clean.isEmpty else { return fallback }
         return clean.count > 120 ? String(clean.prefix(119)) + "…" : clean

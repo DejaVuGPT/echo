@@ -48,8 +48,8 @@ struct EchoCLI {
 
         用法：
           echo-cli doctor                                 只读检查配置、词表与 API Key 就绪状态
-          echo-cli polish [--app <名称>] <待润色文本>      单测 DeepSeek / Ollama Cloud 润色效果与延迟
-          echo-cli replay [--fast] [--no-polish] [--verbose] [--save-history | --no-history] <audio.wav|pcm>
+          echo-cli polish [--translate] [--app <名称>] <文本>  测试中文整理或单步英文直译
+          echo-cli replay [--fast] [--no-polish | --translate] [--verbose] [--save-history | --no-history] <audio.wav|pcm>
                                                           回放 16kHz 单声道音频，默认隔离历史与录音（同 --no-history）
                                                           --save-history 才写入所选配置目录
           echo-cli history [--all]                        查看最近转写历史记录（默认前 20 条）
@@ -71,15 +71,25 @@ struct EchoCLI {
         let effortDisplay = config.llm.reasoningEffort.isEmpty ? "default" : config.llm.reasoningEffort
         print("LLM 节点：\(ErrorSanitizer.endpointSummary(config.llm.baseUrl, apiKey: llmKey)) · 模型 \(config.llm.model) · 推理档位=\(effortDisplay)")
         print("LLM Key：\(llmKey.isEmpty ? "未配置（请填 config.json llm.apiKey 或环境变量 \(config.llm.apiKeyEnv)）" : "已配置（长度 \(llmKey.count)）")")
-        print("全局热键：\(try NormalizedHotkey(config.hotkey).displayName)")
+        let keys = ValidatedHotkeys(config)
+        func describe(_ key: NormalizedHotkey?, error: HotkeyValidationError?) -> String {
+            if error == .translationConflict { return "与主热键冲突，未启用" }
+            if error != nil { return "无效，请检查按键和修饰键" }
+            return key.map { "已启用 \($0.displayName)" } ?? "已关闭"
+        }
+        print("主热键：\(describe(keys.target.primary, error: keys.primaryError))")
+        print("翻译热键：\(describe(keys.target.translate, error: keys.translateError))")
+        print("英文翻译：\(config.llm.translationReadinessError()?.localizedDescription ?? "已就绪")")
     }
 
     static func runPolish(args: [String]) async throws {
+        var mode: OutputMode = .polish
         var activeApp: String?
         var textParts: [String] = []
         var arguments = args.makeIterator()
         while let arg = arguments.next() {
             switch arg {
+            case "--translate": mode = .translateToEnglish
             case "--app":
                 guard let name = arguments.next(), !name.hasPrefix("--"), !name.isEmpty else {
                     usageError("--app 需要应用名称")
@@ -91,14 +101,15 @@ struct EchoCLI {
             }
         }
         let raw = textParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { usageError("请提供待润色文本") }
+        guard !raw.isEmpty else { usageError("请提供待处理文本") }
 
-        let config = try ConfigLoader.load()
+        let config = try ConfigLoader.readIfPresent() ?? EchoConfig()
+        if mode == .translateToEnglish, let error = config.llm.translationReadinessError() { throw error }
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         let polisher = OpenAICompatiblePolisher(config: config.llm, vocab: vocab)
-        let result = try await polisher.polish(rawTranscript: raw, activeApp: activeApp)
+        let result = try await polisher.polish(rawTranscript: raw, activeApp: activeApp, mode: mode)
 
-        let chunkInfo = result.chunkCount > 1 ? "（\(result.chunkCount) 段并发）" : ""
+        let chunkInfo = result.chunkCount > 1 ? "（共 \(result.chunkCount) 段）" : ""
         print("耗时：\(result.latencyMs) ms\(chunkInfo)\(result.skipped ? "（已跳过润色）" : "")")
         print("结果：\n\(result.text)")
     }
@@ -106,6 +117,7 @@ struct EchoCLI {
     static func runReplay(args: [String]) async throws {
         var fast = false
         var noPolish = false
+        var mode: OutputMode = .polish
         var verbose = false
         var saveHistory = false
         var audioPath: String?
@@ -114,6 +126,7 @@ struct EchoCLI {
             switch arg {
             case "--fast": fast = true
             case "--no-polish": noPolish = true
+            case "--translate": mode = .translateToEnglish
             case "--verbose": verbose = true
             case "--save-history": saveHistory = true
             case "--no-history": break // Explicit alias for the isolated default.
@@ -124,12 +137,16 @@ struct EchoCLI {
             }
         }
 
+        if mode == .translateToEnglish && noPolish {
+            usageError("--translate 与 --no-polish 不能同时指定")
+        }
         guard let audioPath, !audioPath.isEmpty else { usageError("请指定 16kHz 单声道 16-bit WAV 或 PCM 文件路径") }
 
         if saveHistory && args.contains("--no-history") {
             usageError("--save-history 与 --no-history 不能同时指定")
         }
         let config = try saveHistory ? ConfigLoader.load() : (ConfigLoader.readIfPresent() ?? EchoConfig())
+        if mode == .translateToEnglish, let error = config.llm.translationReadinessError() { throw error }
         guard !config.asr.resolvedAPIKey().isEmpty else {
             throw ASRError.missingAPIKey(config.asr.apiKeyEnv)
         }
@@ -167,7 +184,7 @@ struct EchoCLI {
             onLog: onLog
         )
 
-        try await pipeline.start(activeApp: "echo-cli")
+        try await pipeline.start(activeApp: "echo-cli", outputMode: mode)
 
         let chunkSize = (AudioFormat.bytesPerSecond * 100) / 1000 // 100ms = 3200 bytes
         let sleepNs: UInt64 = fast ? 25_000_000 : 100_000_000
@@ -183,7 +200,7 @@ struct EchoCLI {
             throw error
         }
 
-        guard let completion = try await pipeline.finishAndPolish(skipPolish: noPolish) else {
+        guard let completion = try await pipeline.finishAndPolish(skipPolish: noPolish, outputMode: mode) else {
             print("未识别出有效语音内容。")
             return
         }
@@ -192,8 +209,9 @@ struct EchoCLI {
         print(completion.entry.rawText)
         if let warning = completion.entry.asrWarning { print("识别告警：\(warning)") }
         if !noPolish {
-            let chunkInfo = completion.chunkCount > 1 ? "，\(completion.chunkCount) 段并发" : ""
-            print("\n=== 润色结果（耗时 \(completion.entry.polishLatencyMs ?? 0) ms\(chunkInfo)\(completion.usedRawFallback ? "，润色失败已回退原文" : "")） ===")
+            let title = mode == .translateToEnglish ? "英文直译结果" : "润色结果"
+            let chunkInfo = completion.chunkCount > 1 ? "，共 \(completion.chunkCount) 段" : ""
+            print("\n=== \(title)（耗时 \(completion.entry.polishLatencyMs ?? 0) ms\(chunkInfo)\(completion.usedRawFallback ? "，润色失败已回退原文" : "")） ===")
             print(completion.textToOutput)
             if completion.usedRawFallback, let err = completion.entry.errorMessage {
                 print("润色告警：\(err)")
@@ -220,7 +238,8 @@ struct EchoCLI {
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm:ss"
         for (idx, item) in items.enumerated() {
-            print("[\(idx + 1)] \(fmt.string(from: item.createdAt)) (\(String(format: "%.1fs", item.durationSeconds)), \(item.status.rawValue)) \(item.preview)")
+            let summary = [item.historyBadges, item.preview].filter { !$0.isEmpty }.joined(separator: " ")
+            print("[\(idx + 1)] \(fmt.string(from: item.createdAt)) (\(String(format: "%.1fs", item.durationSeconds)), \(item.status.rawValue)) \(summary)")
         }
         if !showAll && totalCount > defaultLimit {
             print("仅展示最近 \(defaultLimit) 条（共 \(totalCount) 条），加 --all 查看全部。")

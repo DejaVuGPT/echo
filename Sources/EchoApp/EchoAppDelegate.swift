@@ -1,6 +1,7 @@
 import AppKit
 import EchoCore
 import Foundation
+import os
 import ServiceManagement
 
 @MainActor
@@ -16,20 +17,27 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private final class ActiveSession {
         let id: UUID
         let pipeline: RecordingPipeline
+        let outputMode: OutputMode
+        let isTemporaryTranslation: Bool
+        var escapeRegistered = false
         var captureSession: CaptureSession?
         let drained = DispatchGroup()
         var drainTask: Task<Void, Never>?
         var startTask: Task<Void, Never>?
         var contextTask: Task<Void, Never>?
         var polishingTask: Task<Void, Never>?
-        var rawSaved = false
+        // A synchronous rawSaved callback can precede a failure before the main queue runs.
+        let savedFlag = OSAllocatedUnfairLock(initialState: false)
+        var rawSaved: Bool { savedFlag.withLock { $0 } }
         var restoreFailed = false
         var startPID: pid_t?
         var targetPID: pid_t?
 
-        init(id: UUID, pipeline: RecordingPipeline) {
+        init(id: UUID, pipeline: RecordingPipeline, outputMode: OutputMode, isTemporaryTranslation: Bool = false) {
             self.id = id
             self.pipeline = pipeline
+            self.outputMode = outputMode
+            self.isTemporaryTranslation = isTemporaryTranslation
         }
     }
 
@@ -38,7 +46,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let overlay = WaveformOverlayController()
     private let audioMuteController = AudioMuteController()
-    private lazy var hotkeyManager = HotkeyManager { [weak self] in self?.toggleRecording() }
+    private lazy var hotkeyManager = HotkeyManager { [weak self] key in self?.handleHotkey(key) }
+    private var defaultOutputMode: OutputMode = .polish
+    private var translateHotkeyError: String?
     private var hotkeyError: String?
     private var configError: String?
     private var appliedConfigDate: Date?
@@ -124,41 +134,56 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshConfigIfNeeded() {
         guard case .idle = state else { return }
-        if appliedConfigDate == nil || appliedConfigDate != configModificationDate || configError != nil || hotkeyError != nil {
+        if appliedConfigDate == nil || appliedConfigDate != configModificationDate ||
+            configError != nil || hotkeyError != nil || translateHotkeyError != nil {
             reloadConfig()
         }
     }
 
     private func applyHotkey() {
-        do {
-            let requested = try NormalizedHotkey(config.hotkey)
-            hotkeyError = hotkeyManager.register(requested) ? nil : "热键 \(requested.displayName) 注册失败，可能被其他软件占用"
-        } catch {
-            hotkeyError = error.localizedDescription
+        let keys = ValidatedHotkeys(config)
+        let active = hotkeyManager.active
+        let primary = keys.primaryError == nil ? keys.target.primary : active.primary
+        var translate = keys.target.translate
+        var translateError = keys.translateError
+        if let error = translateError, error != .translationConflict {
+            translate = active.translate
         }
+        // A preserved slot can introduce a collision not present in the parsed config.
+        if primary != nil && primary == translate {
+            translate = nil
+            translateError = .translationConflict
+        }
+        let failures = hotkeyManager.apply(primary: primary, translate: translate)
+        hotkeyError = keys.primaryError.map { "主热键：\($0.localizedDescription)" } ?? failures.primary
+        let validation = translateError.map {
+            $0 == .translationConflict ? $0.localizedDescription : "翻译热键：\($0.localizedDescription)"
+        }
+        let errors = [validation, failures.translate].compactMap { $0 }
+        translateHotkeyError = errors.isEmpty ? nil : errors.joined(separator: "；")
     }
 
-    private func hotkeyDisplayName() -> String {
-        hotkeyManager.activeHotkey?.displayName ?? "未注册热键"
-    }
+    private var currentMode: OutputMode { activeSession?.outputMode ?? defaultOutputMode }
 
     private func updateStatusBarAppearance() {
         guard let button = statusItem.button else { return }
+        let english = currentMode == .translateToEnglish
+        let modeLabel = english ? " EN" : ""
         switch state {
         case .idle:
-            let hasError = configError != nil || hotkeyError != nil || lastErrorText != nil
+            let hasError = configError != nil || hotkeyError != nil || translateHotkeyError != nil || lastErrorText != nil
             let symbol = hasError ? "exclamationmark.triangle" : "waveform"
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Echo")
-            button.title = ""
+            button.title = modeLabel
         case .starting:
             button.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "正在启动录音")
-            button.title = ""
+            button.title = modeLabel
         case .recording(let startedAt):
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "正在录音")
-            button.title = " " + formatElapsed(Date().timeIntervalSince(startedAt))
+            button.title = modeLabel + " " + formatElapsed(Date().timeIntervalSince(startedAt))
         case .polishing:
-            button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "正在整理")
-            button.title = ""
+            button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: english ? "正在翻译" : "正在整理")
+            button.title = modeLabel
         }
     }
 
@@ -180,7 +205,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.cancelActiveSession()
         }
         overlay.model.onCancel = cancel
-        hotkeyManager.registerCancelEscape(onCancel: cancel)
+        session.escapeRegistered = hotkeyManager.registerCancelEscape(onCancel: cancel)
         updateStatusBarAppearance()
     }
 
@@ -194,7 +219,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.model.onCancel = nil
         refreshConfigIfNeeded()
         if session.restoreFailed {
-            let warning = Self.restoreWarning
+            var warning = Self.restoreWarning
+            if case .toast(let message, _) = overlay.model.mode, !message.contains(warning) {
+                warning = message + "。" + warning
+            }
             lastErrorText = warning
             overlay.showToast(warning, isError: true, duration: 4)
         }
@@ -222,10 +250,15 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    @objc private func toggleRecording() {
+    private func handleHotkey(_ key: NormalizedHotkey) {
         switch state {
         case .idle:
-            startRecording()
+            guard configurationReady() else { return }
+            guard let mode = resolveHotkeyOutputMode(for: key, in: hotkeyManager.active, defaultOutputMode: defaultOutputMode) else {
+                updateStatusBarAppearance()
+                return
+            }
+            startRecording(outputMode: mode)
         case .recording:
             stopAndPolish()
         case .starting, .polishing:
@@ -233,8 +266,44 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func startRecording() {
+    @objc private func startDefaultRecording() {
         guard case .idle = state, configurationReady() else { return }
+        startRecording(outputMode: defaultOutputMode)
+    }
+
+    @objc private func startTranslationRecording() {
+        guard case .idle = state, configurationReady() else { return }
+        startRecording(outputMode: .translateToEnglish)
+    }
+
+    private func translationReady(_ llm: LLMConfig) -> Bool {
+        guard let error = llm.translationReadinessError() else { return true }
+        lastErrorText = error.localizedDescription
+        updateStatusBarAppearance()
+        overlay.showToast(error.localizedDescription, isError: true, duration: 3.5)
+        return false
+    }
+
+    @objc private func toggleDefaultOutputMode() {
+        guard case .idle = state else { return }
+        if defaultOutputMode == .polish {
+            do {
+                let latest = try ConfigLoader.readIfPresent() ?? EchoConfig()
+                guard translationReady(latest.llm) else { return }
+            } catch {
+                overlay.showToast("读取配置失败，未切换输出模式", isError: true, duration: 3)
+                return
+            }
+            defaultOutputMode = .translateToEnglish
+        } else {
+            defaultOutputMode = .polish
+        }
+        updateStatusBarAppearance()
+    }
+
+    private func startRecording(outputMode: OutputMode) {
+        guard case .idle = state else { return }
+        guard outputMode == .polish || translationReady(config.llm) else { return }
         guard !config.asr.resolvedAPIKey().isEmpty else {
             let msg = "尚未配置百炼 ASR Key（点击菜单打开 config.json）"
             lastErrorText = msg
@@ -250,7 +319,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.overlay.model.livePreview = text
             }
         })
-        let session = ActiveSession(id: id, pipeline: pipe)
+        let session = ActiveSession(id: id, pipeline: pipe, outputMode: outputMode)
         beginSession(session, state: .starting)
         let front = ActiveWindowContext.currentFrontApp()
         session.startPID = front.pid
@@ -266,7 +335,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 guard granted else { throw AudioCaptureError.permissionDenied }
 
-                try await pipe.start(activeApp: label)
+                try await pipe.start(activeApp: label, outputMode: session.outputMode)
                 guard self.activeSession?.id == id, !Task.isCancelled else {
                     await pipe.cancel()
                     return
@@ -302,7 +371,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 let now = Date()
                 self.state = .recording(startedAt: now)
-                self.overlay.showRecording()
+                self.overlay.showRecording(outputMode: session.outputMode, escapeRegistered: session.escapeRegistered)
                 SoundFeedback.play(.start, enabled: self.config.interactionSounds)
                 if self.config.muteBackgroundAudio {
                     self.audioMuteController.muteForRecording(delayMs: self.config.interactionSounds ? 140 : 0)
@@ -342,7 +411,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.model.audioWarning = "麦克风采集中断，正在保留录音"
         }
         SoundFeedback.play(.stop, enabled: config.interactionSounds)
-        overlay.showPolishing(initialStage: .finalizingASR(liveChars: overlay.model.livePreview.count))
+        overlay.showPolishing(initialStage: .finalizingASR(liveChars: overlay.model.livePreview.count),
+                              outputMode: session.outputMode, escapeRegistered: session.escapeRegistered)
         updateStatusBarAppearance()
 
         let id = session.id
@@ -355,11 +425,13 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             defer { self.endSession(session) }
             do {
-                let result = try await pipe.finishAndPolish(captureInterrupted: captureInterrupted) { [weak self] stage in
+                let saved = session.savedFlag
+                let result = try await pipe.finishAndPolish(
+                    outputMode: session.outputMode, captureInterrupted: captureInterrupted
+                ) { [weak self] stage in
+                    if case .rawSaved = stage { saved.withLock { $0 = true } }
                     Task { @MainActor in
-                        guard let self, let owner = self.activeSession, owner.id == id,
-                              case .polishing = self.state else { return }
-                        if case .rawSaved = stage { owner.rawSaved = true }
+                        guard let self, self.activeSession?.id == id, case .polishing = self.state else { return }
                         self.overlay.updatePolishingStage(stage)
                     }
                 }
@@ -383,15 +455,20 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else if case PipelineFailure.history = error {
                     message += "，请在录音目录查找留底"
                 }
-                self.lastErrorText = message
-                self.overlay.showToast("转写失败：\(message)", isError: true, duration: 3.5)
+                let prefix = session.outputMode == .translateToEnglish && session.rawSaved
+                    ? "翻译失败，中文原文已保存在最近记录：" : "转写失败："
+                self.lastErrorText = prefix + message
+                self.overlay.showToast(prefix + message, isError: true, duration: 4)
             }
         }
     }
 
     private func output(_ completion: PipelineCompletion, targetPID: pid_t?) {
-        let warning = completion.entry.asrWarning
+        let fallback = completion.usedRawFallback ? "润色失败，已回退 ASR 原文" : nil
+        let warnings = [fallback, completion.entry.asrWarning].compactMap { $0 }
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: "。")
         if let warning { lastErrorText = warning }
+
         let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         guard let targetPID, let currentPID, currentPID == targetPID else {
             let reason = targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
@@ -405,32 +482,34 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .pasted:
             if let warning {
                 overlay.showToast(warning, isError: true, duration: 3.5)
-            } else if completion.usedRawFallback {
-                lastErrorText = completion.entry.errorMessage
-                overlay.showToast("润色失败，已贴入 ASR 原文", isError: true, duration: 2.8)
             } else {
                 overlay.hide()
             }
         case .pasteFailed:
-            showPasteFailure()
+            showPasteFailure(warning: warning)
         case .copiedDueToAppSwitch:
-            overlay.showToast("前台应用已变化或无法确认，已复制（Cmd+V 粘贴）" + (warning.map { "。\($0)" } ?? ""),
-                              isError: warning != nil, duration: 2.8)
+            showCopyNotice("前台应用已变化或无法确认，已复制（Cmd+V 粘贴）", warning: warning)
         case .copiedOnlyNeedsAccessibility:
-            overlay.showToast("已复制到剪贴板（请授予辅助功能以自动粘贴）", isError: true, duration: 3.2)
+            showCopyNotice("已复制到剪贴板（请授予辅助功能以自动粘贴）", warning: warning, needsPermission: true)
         }
+    }
+
+    private func showCopyNotice(_ message: String, warning: String?, needsPermission: Bool = false,
+                                source: ToastSource = .session) {
+        overlay.showToast((warning.map { "\($0)。" } ?? "") + message,
+                          isError: warning != nil || needsPermission, duration: 3.2, source: source)
     }
 
     private func copyText(_ text: String, message: String, warning: String? = nil, source: ToastSource = .session) {
         guard ClipboardPaster.copyToClipboard(text) else {
-            showPasteFailure(source: source)
+            showPasteFailure(warning: warning, source: source)
             return
         }
-        overlay.showToast(message + (warning.map { "。\($0)" } ?? ""), isError: warning != nil, duration: 2.8, source: source)
+        showCopyNotice(message, warning: warning, source: source)
     }
 
-    private func showPasteFailure(source: ToastSource = .session) {
-        let message = "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
+    private func showPasteFailure(warning: String? = nil, source: ToastSource = .session) {
+        let message = (warning.map { "\($0)。" } ?? "") + "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
         lastErrorText = message
         overlay.showToast(message, isError: true, duration: 3.5, source: source)
         updateStatusBarAppearance()
@@ -462,7 +541,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .polishing:
             // Leave the local consumer running. Its owner will close the WAV after the last chunk.
             session.polishingTask?.cancel()
-            let message = session.rawSaved ? "已取消整理（ASR 原文已保存在历史记录）" : "已取消转写"
+            let action = session.outputMode == .translateToEnglish ? "翻译" : "整理"
+            let message = session.isTemporaryTranslation ? "已取消翻译" :
+                (session.rawSaved ? "已取消\(action)（ASR 原文已保存在历史记录）" : "已取消转写")
             overlay.showToast(message, duration: 2)
         }
         SoundFeedback.play(.cancel, enabled: config.interactionSounds)
@@ -490,56 +571,73 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         refreshConfigIfNeeded()
         updateStatusBarAppearance()
+        menu.autoenablesItems = false
         menu.removeAllItems()
 
+        let active = hotkeyManager.active
+        let keys = [active.primary, active.translate].compactMap { $0?.displayName }.joined(separator: " / ")
+        let mode = currentMode == .translateToEnglish ? "英文直译" : "中文整理"
         let statusTitle: String
         switch state {
-        case .idle:
-            statusTitle = "空闲 · \(hotkeyDisplayName()) 开始录音"
-        case .starting:
-            statusTitle = "正在启动录音…"
-        case .recording(let startedAt):
-            statusTitle = "录音中 \(formatElapsed(Date().timeIntervalSince(startedAt))) · \(hotkeyDisplayName()) 结束"
-        case .polishing:
-            statusTitle = "正在整理文字…"
+        case .idle: statusTitle = "空闲"
+        case .starting: statusTitle = "正在启动录音…"
+        case .recording(let startedAt): statusTitle = "录音中 \(formatElapsed(Date().timeIntervalSince(startedAt)))"
+        case .polishing: statusTitle = currentMode == .translateToEnglish ? "正在翻译…" : "正在整理…"
         }
-        let header = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-
-        let micItem = NSMenuItem(title: "麦克风：\(AudioCapture.currentInputDeviceName())", action: nil, keyEquivalent: "")
-        micItem.isEnabled = false
-        menu.addItem(micItem)
-
-        if let warning = config.llm.missingKeyWarning() {
-            let item = NSMenuItem(title: warning, action: nil, keyEquivalent: "")
+        func note(_ title: String) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
         }
+        note("\(statusTitle) · \(mode)")
+        let translationKey = active.translate?.displayName ?? (config.translateHotkey == nil ? "已关闭" : "未注册")
+        note("主热键：\(active.primary?.displayName ?? "未注册") · 英文直译：\(translationKey)")
 
-        for err in [configError, hotkeyError, lastErrorText].compactMap({ $0 }) {
-            let errItem = NSMenuItem(title: "最近提示：\(String(err.prefix(48)))", action: nil, keyEquivalent: "")
-            errItem.isEnabled = false
-            menu.addItem(errItem)
+        note("麦克风：\(AudioCapture.currentInputDeviceName())")
+        let readiness = config.llm.translationReadinessError()
+        if let warning = config.llm.missingKeyWarning() {
+            note("英文直译不可用：\(warning)")
+        } else if let readiness {
+            note(readiness.localizedDescription)
+        }
+
+        for err in [configError, hotkeyError, translateHotkeyError, lastErrorText].compactMap({ $0 }) {
+            note("最近提示：\(String(err.prefix(64)))")
         }
 
         menu.addItem(.separator())
-
         switch state {
         case .idle:
-            let startItem = NSMenuItem(title: "开始录音 (\(hotkeyDisplayName()))", action: #selector(startRecording), keyEquivalent: "")
+            let english = defaultOutputMode == .translateToEnglish
+            let label = english ? "开始录音（默认英文）" : "开始录音"
+            let startItem = NSMenuItem(title: label + (active.primary.map { " (\($0.displayName))" } ?? ""),
+                                       action: #selector(startDefaultRecording), keyEquivalent: "")
             startItem.target = self
+            startItem.isEnabled = !english || readiness == nil
             menu.addItem(startItem)
+
+            let translate = NSMenuItem(title: "开始英文直译录音" + (active.translate.map { " (\($0.displayName))" } ?? ""),
+                                       action: #selector(startTranslationRecording), keyEquivalent: "")
+            translate.target = self
+            translate.isEnabled = readiness == nil
+            menu.addItem(translate)
         case .starting:
-            addCancelItem("取消启动 (Esc)", to: menu)
+            addCancelItem("取消启动", to: menu)
         case .recording:
-            let stopItem = NSMenuItem(title: "结束并整理 (\(hotkeyDisplayName()))", action: #selector(stopFromMenu(_:)), keyEquivalent: "")
+            let action = currentMode == .translateToEnglish ? "结束并翻译" : "结束并整理"
+            let stopItem = NSMenuItem(title: action + (keys.isEmpty ? "" : " (\(keys))"),
+                                      action: #selector(stopFromMenu(_:)), keyEquivalent: "")
             stopItem.target = self
             stopItem.representedObject = activeSession?.id
             menu.addItem(stopItem)
-            addCancelItem("取消本次录音 (Esc)", to: menu)
+            addCancelItem("取消本次录音", to: menu)
         case .polishing:
-            addCancelItem(activeSession?.rawSaved == true ? "取消整理，保留原文 (Esc)" : "取消转写 (Esc)", to: menu)
+            let action = currentMode == .translateToEnglish ? "翻译" : "整理"
+            if activeSession?.isTemporaryTranslation == true {
+                addCancelItem("取消翻译", to: menu)
+            } else {
+                addCancelItem(activeSession?.rawSaved == true ? "取消\(action)，保留原文" : "取消转写", to: menu)
+            }
         }
 
         if !ClipboardPaster.isAccessibilityTrusted(prompt: false) {
@@ -564,6 +662,13 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let historyDirItem = NSMenuItem(title: "打开历史与录音目录", action: #selector(openConfigDirectory), keyEquivalent: "")
         historyDirItem.target = self
         menu.addItem(historyDirItem)
+
+        let modeItem = NSMenuItem(title: "默认输出为英文（重启后恢复中文）",
+                                  action: #selector(toggleDefaultOutputMode), keyEquivalent: "")
+        modeItem.target = self
+        modeItem.state = defaultOutputMode == .translateToEnglish ? .on : .off
+        modeItem.isEnabled = activeSession == nil
+        menu.addItem(modeItem)
 
         let muteItem = NSMenuItem(title: "录音时自动静音背景声音", action: #selector(toggleMuteBackgroundAudio), keyEquivalent: "")
         muteItem.target = self
@@ -597,7 +702,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addCancelItem(_ title: String, to menu: NSMenu) {
-        let item = NSMenuItem(title: title, action: #selector(cancelFromMenu(_:)), keyEquivalent: "")
+        let hint = activeSession?.escapeRegistered == true ? " (Esc)" : ""
+        let item = NSMenuItem(title: title + hint, action: #selector(cancelFromMenu(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = activeSession?.id
         menu.addItem(item)
@@ -608,6 +714,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let countLabel = totalCount > items.count ? "\(items.count) / \(totalCount)" : "\(items.count)"
         let historyRoot = NSMenuItem(title: "最近记录（\(countLabel)）", action: nil, keyEquivalent: "")
         let sub = NSMenu()
+        sub.autoenablesItems = false
+        let translationReady = config.llm.translationReadinessError() == nil
         if items.isEmpty {
             let empty = NSMenuItem(title: "暂无转写记录", action: nil, keyEquivalent: "")
             empty.isEnabled = false
@@ -615,14 +723,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             let fmt = HistoryMenuTime()
             for entry in items {
-                let badge: String
-                switch entry.status {
-                case .asrFailed: badge = "[识别失败] "
-                case .polishFailed: badge = "[未润色] "
-                default: badge = entry.asrWarning == nil ? "" : "[转写可能不完整] "
-                }
-                let audioBadge = entry.audioWarning == nil ? "" : "[录音文件异常] "
-                let title = "\(fmt.string(from: entry.createdAt)) \(audioBadge)\(badge)\(entry.preview)"
+                let title = [fmt.string(from: entry.createdAt), entry.historyBadges, entry.preview]
+                    .filter { !$0.isEmpty }.joined(separator: " ")
                 let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 let rowSub = NSMenu()
                 rowSub.autoenablesItems = false
@@ -635,18 +737,24 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     row.action = #selector(copyPreferredEntry(_:))
                     row.target = self
                     row.representedObject = entry
-                    for (label, action) in [
-                        ("复制整理稿", #selector(copyPreferredEntry(_:))),
-                        ("复制 ASR 原文", #selector(copyRawEntry(_:))),
-                        ("重新润色并复制", #selector(retryPolishEntry(_:)))
-                    ] {
+                    func add(_ label: String, _ action: Selector, enabled: Bool = true) {
                         let item = NSMenuItem(title: label, action: action, keyEquivalent: "")
                         item.target = self
                         item.representedObject = entry
-                        if action == #selector(retryPolishEntry(_:)) {
-                            item.isEnabled = activeSession == nil && config.llm.enabled
-                        }
+                        item.isEnabled = enabled
                         rowSub.addItem(item)
+                    }
+                    if let copy = entry.primaryCopyTitle {
+                        add(copy, #selector(copyPreferredEntry(_:)))
+                        if copy != "复制 ASR 原文" { add("复制 ASR 原文", #selector(copyRawEntry(_:))) }
+                    }
+                    if let retry = entry.retryTitle {
+                        let ready = entry.effectiveOutputMode == .translateToEnglish ? translationReady : config.llm.enabled
+                        add(retry, #selector(retryPolishEntry(_:)), enabled: activeSession == nil && ready)
+                    }
+                    if canOfferTranslation(entry) {
+                        add("翻译为英文并复制", #selector(translateEntry(_:)),
+                            enabled: activeSession == nil && translationReady)
                     }
                 }
 
@@ -668,48 +776,82 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Actions
 
     @objc private func copyPreferredEntry(_ sender: NSMenuItem) {
-        guard let entry = sender.representedObject as? HistoryEntry else { return }
+        guard let entry = sender.representedObject as? HistoryEntry, entry.primaryCopyTitle != nil else { return }
         copyText(entry.preferredText, message: "已复制到剪贴板", source: .menu)
     }
 
     @objc private func copyRawEntry(_ sender: NSMenuItem) {
-        guard let entry = sender.representedObject as? HistoryEntry else { return }
+        guard let entry = sender.representedObject as? HistoryEntry, entry.status != .asrFailed else { return }
         copyText(entry.rawText, message: "已复制 ASR 原文", source: .menu)
     }
 
+    private func canOfferTranslation(_ entry: HistoryEntry) -> Bool {
+        entry.canTranslateTemporarily &&
+            !(entry.effectiveOutputMode == .translateToEnglish && entry.status == .completed && entry.hasPolishedText)
+    }
+
     @objc private func retryPolishEntry(_ sender: NSMenuItem) {
-        guard case .idle = state, let entry = sender.representedObject as? HistoryEntry,
-              entry.status != .asrFailed, configurationReady() else { return }
-        guard config.llm.enabled else {
+        guard let entry = sender.representedObject as? HistoryEntry, entry.retryTitle != nil,
+              let mode = entry.effectiveOutputMode else { return }
+        processHistory(entry, mode: mode, temporary: false)
+    }
+
+    @objc private func translateEntry(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? HistoryEntry, canOfferTranslation(entry) else { return }
+        processHistory(entry, mode: .translateToEnglish, temporary: true)
+    }
+
+    private func processHistory(_ entry: HistoryEntry, mode: OutputMode, temporary: Bool) {
+        guard case .idle = state, configurationReady() else { return }
+        if mode == .translateToEnglish {
+            guard translationReady(config.llm) else { return }
+        } else if !config.llm.enabled {
             overlay.showToast("未启用润色功能", isError: true, duration: 2.5)
             return
         }
         let id = UUID()
         let pipe = RecordingPipeline(config: config, historyStore: historyStore)
-        let session = ActiveSession(id: id, pipeline: pipe)
-        session.rawSaved = true
+        let session = ActiveSession(id: id, pipeline: pipe, outputMode: mode, isTemporaryTranslation: temporary)
+        session.savedFlag.withLock { $0 = true }
         beginSession(session, state: .polishing)
-        overlay.showPolishing(initialStage: .polishing(PolishProgress(
-            generatedChars: 0, totalSourceChars: entry.rawText.count, previewText: "",
-            chunkCount: 1, completedChunks: 0
-        )))
-
+        let stage: @Sendable (PolishProgress) -> PipelineStage = { progress in
+            mode == .translateToEnglish ? .translating(progress) : .polishing(progress)
+        }
+        let initial = PolishProgress(generatedChars: 0, totalSourceChars: entry.rawText.count, previewText: "",
+                                     chunkCount: 1, completedChunks: 0)
+        overlay.showPolishing(initialStage: stage(initial), outputMode: mode, escapeRegistered: session.escapeRegistered)
+        let action = temporary ? "翻译" : (mode == .translateToEnglish ? "重新翻译" : "重新润色")
         session.polishingTask = Task { @MainActor [weak self] in
             guard let self, self.activeSession?.id == id, !Task.isCancelled else { return }
             defer { self.endSession(session) }
+            let progress: @Sendable (PolishProgress) -> Void = { [weak self] value in
+                Task { @MainActor in
+                    guard let self, self.activeSession?.id == id else { return }
+                    self.overlay.updatePolishingStage(stage(value))
+                }
+            }
             do {
-                let updated = try await pipe.retryPolish(entry: entry) { [weak self] progress in
-                    Task { @MainActor in
-                        guard let self, self.activeSession?.id == id else { return }
-                        self.overlay.updatePolishingStage(.polishing(progress))
-                    }
+                let text: String
+                if temporary {
+                    text = try await pipe.translateEntry(entry, onProgress: progress)
+                } else {
+                    text = try await pipe.retryPolish(entry: entry, onProgress: progress).preferredText
                 }
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
-                self.copyText(updated.preferredText, message: "重新润色完成并已复制")
+                if ClipboardPaster.copyToClipboard(text) {
+                    self.overlay.showToast("\(action)完成并已复制")
+                } else if temporary {
+                    let message = "无法写入剪贴板，请重试翻译"
+                    self.lastErrorText = message
+                    self.overlay.showToast(message, isError: true, duration: 3.0)
+                } else {
+                    self.showPasteFailure()
+                }
             } catch {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
-                self.lastErrorText = error.localizedDescription
-                self.overlay.showToast("重新润色失败：\(error.localizedDescription)", isError: true, duration: 3.0)
+                let message = "\(action)失败：\(error.localizedDescription)"
+                self.lastErrorText = message
+                self.overlay.showToast(message, isError: true, duration: 3.0)
             }
         }
     }

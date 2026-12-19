@@ -37,8 +37,100 @@ package struct HistoryMenuTime {
 }
 
 extension LLMConfig {
+    package func translationReadinessError(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> PipelineFailure? {
+        guard enabled else { return .translationDisabled }
+        guard !resolvedAPIKey(environment: environment).isEmpty else { return .translationMissingKey }
+        return nil
+    }
+
     package func missingKeyWarning(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         guard enabled, resolvedAPIKey(environment: environment).isEmpty else { return nil }
         return "已开启润色但未配置 LLM Key，请在 config.json 填写 llm.apiKey 或设 llm.enabled=false"
+    }
+}
+
+extension HistoryEntry {
+    package var canTranslateTemporarily: Bool { hasUsableTranscript }
+
+    package var historyBadge: String {
+        if status == .asrFailed { return "[识别失败]" }
+        switch effectiveOutputMode {
+        case nil: return "[未知模式]"
+        case .translateToEnglish:
+            if status == .polishFailed { return "[翻译失败]" }
+            return status == .completed && hasPolishedText ? "[EN]" : "[待翻译]"
+        case .polish:
+            if status == .polishFailed { return "[未润色]" }
+            return hasPolishedText ? "" : "[仅原文]"
+        }
+    }
+
+    package var historyBadges: String {
+        var badges: [String] = []
+        if audioWarning != nil { badges.append("[录音文件异常]") }
+        if asrWarning != nil { badges.append("[转写可能不完整]") }
+        let badge = historyBadge
+        if !badge.isEmpty { badges.append(badge) }
+        return badges.joined(separator: " ")
+    }
+
+    package var primaryCopyTitle: String? {
+        guard status != .asrFailed else { return nil }
+        guard hasPolishedText else { return "复制 ASR 原文" }
+        switch effectiveOutputMode {
+        case .polish: return "复制整理稿"
+        case .translateToEnglish: return "复制英文译稿"
+        case nil: return "复制处理稿"
+        }
+    }
+
+    package var retryTitle: String? {
+        guard hasUsableTranscript, let mode = effectiveOutputMode else { return nil }
+        return mode == .translateToEnglish ? "重新翻译并复制" : "重新润色并复制"
+    }
+}
+
+extension PipelineStage {
+    package var statusTitle: String {
+        switch self {
+        case .finalizingASR(let chars):
+            return chars > 0 ? "收尾识别中…（已识别 \(chars) 字）" : "收尾识别中…"
+        case .rawSaved(let entry):
+            return "原文已保存（\(entry.rawText.count) 字）"
+        case .polishing(let progress), .translating(let progress):
+            let tag: String
+            if progress.chunkCount <= 1 {
+                tag = ""
+            } else if progress.completedChunks > 0 {
+                tag = "·已完成 \(progress.completedChunks)/\(progress.chunkCount) 段"
+            } else {
+                tag = "·共 \(progress.chunkCount) 段"
+            }
+            if case .translating = self {
+                let count = progress.generatedChars > 0
+                    ? "已生成 \(progress.generatedChars) 字符" : "共 \(progress.totalSourceChars) 字"
+                return "翻译中…（\(count)\(tag)）"
+            }
+            if progress.generatedChars == 0 {
+                return "整理中…（共 \(progress.totalSourceChars) 字\(tag)）"
+            }
+            return "整理中 \(progress.generatedChars)/\(progress.totalSourceChars) 字\(tag)"
+        }
+    }
+
+    /// The session owner checks identity first; reject callbacks delivered out of order.
+    package func advancing(to next: PipelineStage) -> PipelineStage {
+        switch (self, next) {
+        case let (.finalizingASR(old), .finalizingASR(new)):
+            return new >= old ? next : self
+        case (.finalizingASR, _), (.rawSaved, .polishing), (.rawSaved, .translating):
+            return next
+        case let (.polishing(old), .polishing(new)), let (.translating(old), .translating(new)):
+            return new.generatedChars >= old.generatedChars && new.completedChunks >= old.completedChunks ? next : self
+        default:
+            return self
+        }
     }
 }
