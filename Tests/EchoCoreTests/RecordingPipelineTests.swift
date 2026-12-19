@@ -138,6 +138,58 @@ extension TestRunner {
             try expect(reopened.recent().first?.preferredText == "离线重试", "retry not saved")
         }
 
+        await runTest("pipelineRetrySessionDoesNotStartRecording") {
+            let f = try RecordingFixture(root)
+            let started = Flag()
+            let pipe = f.pipeline(asr: TestASR(started: started))
+            let entry = HistoryEntry(rawText: "原文")
+            try f.store.upsert(entry)
+            let updated = try await pipe.retryPolish(entry: entry)
+            try expect(updated.preferredText == "原文。", "retry used the wrong polisher")
+            try expect(!started.isSet && !FileManager.default.fileExists(atPath: f.recordings.path),
+                       "history retry started a recording")
+        }
+
+        await runTest("pipelineSynchronousTerminationFlush") {
+            let f = try RecordingFixture(root)
+            let pipe = f.pipeline()
+            try await f.record(pipe)
+            let tail = Data([5, 6])
+            await pipe.appendAudio(tail)
+            guard let wav = try f.wavs().first else { throw TestFailure(description: "no active recording") }
+            // No await or actor hop between termination and the strict WAV read.
+            try pipe.flushActiveWAVForTermination()
+            try expect(try AudioFormat.readPCM16(from: wav) == f.pcm + tail, "termination lost the final PCM")
+            try pipe.flushActiveWAVForTermination()
+            await pipe.cancel(keepingAudio: true)
+            try f.store.upsert(HistoryEntry(rawText: "next"))
+            try expect(try AudioFormat.readPCM16(from: wav) == f.pcm + tail, "cleanup deleted terminated WAV")
+        }
+
+        await runTest("pipelineCaptureInterruptionKeepsAudioEvenWithConfirmedSilence") {
+            for text in ["", "中断前的原文"] {
+                let f = try RecordingFixture(root)
+                let called = Flag()
+                let pipe = f.pipeline(asr: TestASR(text: text)) { _, _, _, _ in
+                    called.set()
+                    return PolishResult(text: "unexpected", latencyMs: 0)
+                }
+                try await f.record(pipe)
+                if text.isEmpty {
+                    let error = try await expectedFailure { try await pipe.finishAndPolish(captureInterrupted: true) }
+                    try expect(error.localizedDescription.contains("采集中断"), "missing interruption reason")
+                } else {
+                    let result = try await pipe.finishAndPolish(captureInterrupted: true)
+                    try expect(result?.entry.asrWarning?.contains("采集中断") == true, "missing capture warning")
+                }
+                let saved = try f.diskEntry()
+                try expect(saved.rawText == text && !called.isSet, "interrupted draft changed")
+                try expect(saved.status == (text.isEmpty ? .asrFailed : .completed), "incorrect interrupted status")
+                try f.store.upsert(HistoryEntry(rawText: "next"))
+                try f.verifyAudio(saved)
+            }
+        }
+
         await runTest("pipelineRawSavedOnDiskBeforePolishAndLateCancellation") {
             let f = try RecordingFixture(root)
             let stageSeen = Flag()

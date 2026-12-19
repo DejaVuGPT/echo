@@ -7,7 +7,7 @@
 Echo 采用纯 Swift 单体架构，零外部包依赖、零本地后台守护进程，打包为 `LSUIElement` 菜单栏应用（`Echo.app`）：
 
 ```text
-Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临时绑定 Esc 取消)
+Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 启动/录音/整理期间临时绑定 Esc 取消)
   -> 即刻弹出 NSPanel (.nonactivatingPanel) 胶囊 + 可选静音系统外放 + AVAudioEngine (16kHz / 1ch / Int16 PCM，提示音默认静音可按需开启)
      |-- 读取前台应用名与焦点窗口标题（复用辅助功能权限、80ms 超时、80 字截断，不抓正文）
      |-- 同步增量写入 ~/.config/echo/recordings/<id>.wav（长录音本地兜底）
@@ -15,7 +15,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
      `-- 并行建连阿里云百炼 qwen3-asr-flash-realtime（握手与重连期间按序缓存音频，超限丢片时保留 WAV 并告警）
            (OpenAI-Beta: realtime=v1, turn_detection: server_vad, corpus.text 注入个人词表, 留空 language)
   -> 再次按 Option+E 结束
-     |-- 立即恢复录音前系统静音状态 + 发送 320ms 尾静音 + session.finish，胶囊实时显示「收尾识别中」
+     |-- 排空转换器尾音，恢复系统声音，等待本地分片写入并入队，再发送 320ms 尾静音 + session.finish，胶囊实时显示「收尾识别中」
      |-- 立即将 ASR 原文落盘至 ~/.config/echo/history/entries.jsonl（防丢稿）
      |-- 流式调用 OpenAI 兼容 LLM（显式关思考；超 1200 字自动按句边界与续句保护分段并发润色，带前段只读上下文）
      |     胶囊实时展示阶段与已生成字数进度（不显示冗长文字预览）；整理中可按 Esc 取消并保留原文
@@ -23,6 +23,12 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
 ```
 
 离线测试通过 `package` 级构造器替换 HTTP 流、WebSocket、ASR 会话与润色闭包，可单独指定录音目录，不改变 App 和 CLI 的公开调用方式。HTTP 流按字节切行，完整行才解码 UTF-8，收到 `[DONE]` 后停止读取。
+
+### App 会话与采集顺序
+
+- 主线程按 `idle → starting → recording → polishing → idle` 管理录音。配置和 ASR Key 通过检查后即绑定本次 `ActiveSession` 的 UUID 和 Esc，再请求麦克风权限。异步恢复、界面回调和最终清理都校验 UUID。只有空闲时可在历史中重新润色，重试使用独立会话，不启动采集和 ASR。
+- 每次录音独占引擎与转换器。tap 在锁内转换、按序投递 3200 B 分片，锁外计算电平。停录在锁外移除 tap 并停引擎，锁内以 `.endOfStream` 排空尾帧并结束流。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
+- 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采、等本地消费结束并回写 WAV 头，不等待网络。静音仅恢复 Echo 改动的通道；失败通道再试一次，仍失败时保留状态并提示。
 
 ## 2. 长录音（10~20 分钟连续口述）容错设计
 
@@ -39,7 +45,7 @@ Option+E (Carbon RegisterEventHotKey, 纯 Toggle 模式; 录音/整理期间临�
 
 - `WAVWriter` 以 `0600` 独占创建文件，逐片写入，仅计入写入成功的字节。停录时同步回写头部、刷盘并关闭，报告最早的写入或关闭错误。常规读取拒绝截断、奇数字节 PCM 及未回写的占位头；仅显式调用 `readPCM16AllowingUnfinalizedHeader(from:)` 才会从 Echo 的零长度占位头后恢复完整样本。
 - 管线先写本地 WAV，再将音频交给独立发送任务。发送缓冲最多容纳 100 个分片，溢出只影响转写，丢弃字节数计入告警。停录先关闭 WAV，再等待发送任务和 ASR 收尾。
-- 仅在收到 `session.finished`、无传输错误、无丢片、WAV 正常关闭且转写为空时，按无语音删除 WAV。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
+- 仅在采集正常、收到 `session.finished`、无传输错误、无丢片、WAV 正常关闭且转写为空时，按无语音删除 WAV。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
 - App 只持有一个 `HistoryStore`，配置重载只更新保留策略。保存失败不发布内存快照、不清理录音。默认保留最近 5 条普通录音；在途录音、当前历史中的 `raw_saved` / `asr_failed` / `polish_failed` 及有转写告警的录音均不计入配额，配额为 0 也受保护。
 - 取消整理后，迟到结果不能覆盖已保存原文。重新润色失败或取消时保留已有整理稿；没有成功稿时标记 `polish_failed`。
 

@@ -66,6 +66,37 @@ package typealias ASRFactory = @Sendable (
 
 package typealias PolisherFactory = @Sendable (LLMConfig, Vocab) -> PolishHandler
 
+/// Keep the writer reachable until close has finished, even if termination races actor cleanup.
+private final class ActiveWAV: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writer: WAVWriter?
+    private var terminating = false
+
+    var current: WAVWriter? { lock.withLock { writer } }
+
+    func open(_ url: URL) throws {
+        try lock.withLock {
+            guard !terminating else { throw CancellationError() }
+            writer = try WAVWriter(url: url)
+        }
+    }
+
+    func close(_ current: WAVWriter, discard: Bool = false) throws {
+        try lock.withLock {
+            defer { writer = nil }
+            try current.close()
+            if discard && !terminating { try FileManager.default.removeItem(at: current.url) }
+        }
+    }
+
+    func flushForTermination() throws {
+        try lock.withLock {
+            terminating = true
+            try writer?.close()
+        }
+    }
+}
+
 /// Manages one recording -> realtime ASR -> raw persistence -> LLM polish lifecycle.
 public actor RecordingPipeline {
     private let config: EchoConfig
@@ -78,7 +109,7 @@ public actor RecordingPipeline {
     private let polisherFactory: PolisherFactory
 
     private var asrClient: (any RealtimeASRSession)?
-    private var wavWriter: WAVWriter?
+    private nonisolated let activeWAV = ActiveWAV()
     private var audioFeed: AsyncStream<Data>.Continuation?
     private var sender: Task<Void, Never>?
     private var droppedBytes = 0
@@ -137,7 +168,7 @@ public actor RecordingPipeline {
         let audioURL = recordingsDirectory.appendingPathComponent("\(currentEntryID).wav")
         historyStore.registerActiveAudioPath(audioURL.path)
         do {
-            wavWriter = try WAVWriter(url: audioURL)
+            try activeWAV.open(audioURL)
         } catch {
             historyStore.unregisterActiveAudioPath(audioURL.path)
             throw error
@@ -152,7 +183,7 @@ public actor RecordingPipeline {
             await cancel()
             throw error
         }
-        guard wavWriter != nil else { throw CancellationError() }
+        guard activeWAV.current != nil else { throw CancellationError() }
 
         // Keep WebSocket latency off the local write path. 100 normal 100 ms chunks = 10 s.
         let (stream, feed) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(100))
@@ -171,7 +202,7 @@ public actor RecordingPipeline {
     }
 
     public func appendAudio(_ pcmChunk: Data) async {
-        guard let writer = wavWriter, let feed = audioFeed, !pcmChunk.isEmpty else { return }
+        guard let writer = activeWAV.current, let feed = audioFeed, !pcmChunk.isEmpty else { return }
         writer.append(pcmChunk)
         switch feed.yield(pcmChunk) {
         case .dropped(let lost): droppedBytes += lost.count
@@ -180,9 +211,17 @@ public actor RecordingPipeline {
         }
     }
 
+    /// The app stops capture and drains its stream first. No actor hop is required during termination.
+    public nonisolated func flushActiveWAVForTermination() throws {
+        try activeWAV.flushForTermination()
+    }
+
     public func cancel() async {
-        guard let writer = wavWriter else { return }
-        wavWriter = nil
+        await cancel(keepingAudio: false)
+    }
+
+    package func cancel(keepingAudio: Bool) async {
+        guard let writer = activeWAV.current else { return }
         audioFeed?.finish()
         audioFeed = nil
         sender?.cancel()
@@ -190,11 +229,11 @@ public actor RecordingPipeline {
         let asr = asrClient
         asrClient = nil
         do {
-            try writer.close()
-            try FileManager.default.removeItem(at: writer.url)
+            try activeWAV.close(writer, discard: !keepingAudio)
         } catch {
             onLog?("取消录音时清理失败：\(error.localizedDescription)")
         }
+        if keepingAudio { historyStore.protectUnsavedAudioPath(writer.url.path) }
         historyStore.unregisterActiveAudioPath(writer.url.path)
         await asr?.cancel()
     }
@@ -208,9 +247,15 @@ public actor RecordingPipeline {
         skipPolish: Bool = false,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
-        guard let asr = asrClient, let writer = wavWriter else { return nil }
-        // Take ownership before suspending: cancel() must never delete a stopped recording.
-        wavWriter = nil
+        try await finishAndPolish(skipPolish: skipPolish, captureInterrupted: false, onStage: onStage)
+    }
+
+    package func finishAndPolish(
+        skipPolish: Bool = false,
+        captureInterrupted: Bool,
+        onStage: (@Sendable (PipelineStage) -> Void)? = nil
+    ) async throws -> PipelineCompletion? {
+        guard let asr = asrClient, let writer = activeWAV.current else { return nil }
         audioFeed?.finish()
         audioFeed = nil
         let audioPath = writer.url.path
@@ -222,7 +267,7 @@ public actor RecordingPipeline {
 
         // Even if the disk failed, salvage any server transcript before reporting the error.
         var closeFailure: Error?
-        do { try writer.close() } catch { closeFailure = error }
+        do { try activeWAV.close(writer) } catch { closeFailure = error }
         let pendingSender = sender
         let cleanup = ASRCleanup()
         var entry = HistoryEntry(
@@ -259,7 +304,7 @@ public actor RecordingPipeline {
 
         let raw = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let lostBytes = result.droppedAudioBytes + droppedBytes
-        let incomplete = !result.serverConfirmedFinish || result.encounteredTransportError || lostBytes != 0
+        let incomplete = captureInterrupted || !result.serverConfirmedFinish || result.encounteredTransportError || lostBytes != 0
         entry.rawText = raw
         entry.asrLatencyMs = result.finishLatencyMs
         guard !raw.isEmpty else {
@@ -268,7 +313,9 @@ public actor RecordingPipeline {
                 return nil
             }
             let reason: String
-            if lostBytes > 0 {
+            if captureInterrupted {
+                reason = "麦克风采集中断"
+            } else if lostBytes > 0 {
                 reason = "识别时丢失 \(lostBytes) 字节音频"
             } else {
                 reason = result.encounteredTransportError ? "识别连接异常" : "服务端未确认识别结束"
@@ -280,7 +327,9 @@ public actor RecordingPipeline {
             throw PipelineFailure.asrFailed(reason)
         }
 
-        if incomplete {
+        if captureInterrupted {
+            entry.asrWarning = "麦克风采集中断，已保留录音和识别原文"
+        } else if incomplete {
             let reason = lostBytes > 0 ? "丢失 \(lostBytes) 字节音频" : "连接异常或结束未确认"
             entry.asrWarning = "\(reason)，转写可能不完整，已保留录音"
         }
@@ -291,7 +340,7 @@ public actor RecordingPipeline {
         try Task.checkCancellation()
 
         let polished: PolishResult
-        if skipPolish || !config.llm.enabled {
+        if captureInterrupted || skipPolish || !config.llm.enabled {
             polished = PolishResult(text: raw, latencyMs: 0, skipped: true)
         } else {
             let recentHistory = RecentHistoryContext.build(
@@ -322,6 +371,17 @@ public actor RecordingPipeline {
         try persist(entry)
         return PipelineCompletion(
             entry: entry, textToOutput: polished.text, usedRawFallback: false, chunkCount: polished.chunkCount
+        )
+    }
+
+    /// Reuse this session's config, history and polisher without starting capture or ASR.
+    package func retryPolish(
+        entry: HistoryEntry,
+        onProgress: (@Sendable (PolishProgress) -> Void)? = nil
+    ) async throws -> HistoryEntry {
+        try await Self.retryPolish(
+            entry: entry, config: config, historyStore: historyStore, onProgress: onProgress,
+            polisherFactory: polisherFactory
         )
     }
 

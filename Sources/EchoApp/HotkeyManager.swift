@@ -114,10 +114,9 @@ final class HotkeyManager {
                     DispatchQueue.main.async {
                         manager.onTrigger()
                     }
-                } else if hotKeyID.id == HotkeyManager.cancelEscapeHotKeyID {
-                    DispatchQueue.main.async {
-                        manager.onCancelEscape?()
-                    }
+                } else if hotKeyID.id == HotkeyManager.cancelEscapeHotKeyID, let cancel = manager.onCancelEscape {
+                    // Capture this session's closure, not whichever one is registered at delivery time.
+                    DispatchQueue.main.async { cancel() }
                 }
                 return noErr
             },
